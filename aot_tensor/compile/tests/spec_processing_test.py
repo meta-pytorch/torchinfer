@@ -187,6 +187,33 @@ class GenCompileArgTest(unittest.TestCase):
             f"Got: {set(triton_would_set_divisibility_for)}. ",
         )
 
+    def test_scalar_div8_reaches_triton_without_weakening_div16(self) -> None:
+        raw_spec: Dict[str, Any] = {
+            "signature": [
+                ("*fp16", 16),
+                ("*fp16", 16),
+                ("*fp16", 16),
+                ("*fp16", 16),
+                ("i64", 8),
+                ("i32", 16),
+                "i32",
+            ],
+        }
+        unit = OpsUnit.from_raw_specs([raw_spec], GPUTarget("hip", "gfx950", 64))
+        spec = unit.specs[0]
+        spec.divisible_by_8.add(5)
+        spec.divisible_by_16.discard(0)
+        spec.divisible_by_8.add(0)
+        spec.constants[15] = 64
+        spec.divisible_by_8.add(15)
+        source = gen_compile_arg(spec, _addmm_fwd)[0]
+        self.assertEqual(source.attrs[(4,)], [["tt.divisibility", 8]])
+        self.assertEqual(source.attrs[(5,)], [["tt.divisibility", 16]])
+        self.assertNotIn((0,), source.attrs)
+        self.assertNotIn((6,), source.attrs)
+        self.assertNotIn((15,), source.attrs)
+        self.assertEqual(source.constants[(15,)], 64)
+
     def test_signature_translated_by_param_name(self) -> None:
         """spec.signature[idx] → ASTSource.signature[param_name_at_idx]."""
         spec = KernelSpec(

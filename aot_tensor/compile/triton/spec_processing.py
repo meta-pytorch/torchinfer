@@ -441,6 +441,9 @@ def gen_compile_arg(
         for idx in spec.divisible_by_16
         if idx not in spec.constants
     }
+    for idx in spec.divisible_by_8 - spec.divisible_by_16 - spec.constants.keys():
+        if not spec.signature[idx].startswith("*"):
+            new_attrs[(idx,)] = [["tt.divisibility", 8]]
     for idx in spec.pointer_range_32:
         new_attrs.setdefault((idx,), []).append(["tt.pointer_range", 32])
 
