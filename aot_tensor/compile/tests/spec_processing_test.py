@@ -36,6 +36,7 @@ from aot_tensor.compile.triton.spec_processing import (
     _wider_type,
     AutotuneAttrs,
     compute_autotune_param_names,
+    Divisibility,
     gen_compile_arg,
     KernelSpec,
     MAX_POINTER_RANGE_32_VARIANTS,
@@ -134,93 +135,46 @@ def _make_kernel_spec(**kwargs: Any) -> KernelSpec:
     defaults: Dict[str, Any] = {
         "signature": {},
         "constants": {},
-        "divisible_by_16": set(),
-        "divisible_by_8": set(),
+        "divisibility": {},
     }
     defaults.update(kwargs)
     return KernelSpec(**defaults)
 
 
 class GenCompileArgTest(unittest.TestCase):
-    def test_ops_divisibility_info_reaches_triton(self) -> None:
-        """Test that divisibility info from aot_tensor/fb/ops reaches triton IR."""
-        raw_spec: Dict[str, Any] = {
-            "signature": [
-                ("*fp32", 16),
-                ("*fp32", 16),
-                ("*fp32", 16),
-                ("*fp32", 16),
-                ("i32", 16),
-                ("i32", 16),
-                ("i32", 16),
-            ],
-        }
-
-        unit = OpsUnit.from_raw_specs([raw_spec], GPUTarget("cuda", 80, 32))
-        spec = unit.specs[0]
-
-        self.assertEqual(
-            spec.divisible_by_16,
-            {0, 1, 2, 3, 4, 5, 6},
-            "convert_specs should identify all args with 16 hint as divisible_by_16",
+    @parameterized.expand(
+        [
+            ("div16_wins_over_div8", [("*fp16", 16), ("i32", 16)], {0: 16, 1: 16}),
+            ("scalar_div8", [("*fp16", 16), ("i64", 8)], {0: 16, 1: 8}),
+            ("pointer_div8_dropped", [("*fp16", 8), ("i32", 16)], {1: 16}),
+            ("constant_dropped", [("*fp16", 16), 64], {0: 16}),
+            ("no_hint", [("*fp16", 16), "i32"], {0: 16}),
+        ]
+    )
+    def test_divisibility_reaches_triton(
+        self,
+        _name: str,
+        signature: List[SignatureElement],
+        expected: Dict[int, int],
+    ) -> None:
+        unit = OpsUnit.from_raw_specs(
+            [{"signature": signature}], GPUTarget("cuda", 80, 32)
         )
-
-        result = gen_compile_arg(spec, _addmm_fwd)
+        spec = unit.specs[0]
+        self.assertEqual(spec.divisibility, expected)
         # Triton's ASTFunction stores these attrs unchanged; read them directly
         # because upstream and Meta builds construct ASTFunction differently.
-        attrs = result[0].attrs
-
-        triton_would_set_divisibility_for: List[int] = []
-        for idx in spec.divisible_by_16:
-            path = (idx,)
-            attr_specs = attrs.get(path, [])
-            if attr_specs:
-                for attr_name, _ in attr_specs:
-                    if attr_name == "tt.divisibility":
-                        triton_would_set_divisibility_for.append(idx)
-
         self.assertEqual(
-            set(triton_would_set_divisibility_for),
-            spec.divisible_by_16,
-            "Triton should set tt.divisibility for all divisible_by_16 args. "
-            f"Expected: {spec.divisible_by_16}, "
-            f"Got: {set(triton_would_set_divisibility_for)}. ",
+            gen_compile_arg(spec, _addmm_fwd)[0].attrs,
+            {(i,): [["tt.divisibility", d]] for i, d in expected.items()},
         )
-
-    def test_scalar_div8_reaches_triton_without_weakening_div16(self) -> None:
-        raw_spec: Dict[str, Any] = {
-            "signature": [
-                ("*fp16", 16),
-                ("*fp16", 16),
-                ("*fp16", 16),
-                ("*fp16", 16),
-                ("i64", 8),
-                ("i32", 16),
-                "i32",
-            ],
-        }
-        unit = OpsUnit.from_raw_specs([raw_spec], GPUTarget("hip", "gfx950", 64))
-        spec = unit.specs[0]
-        spec.divisible_by_8.add(5)
-        spec.divisible_by_16.discard(0)
-        spec.divisible_by_8.add(0)
-        spec.constants[15] = 64
-        spec.divisible_by_8.add(15)
-        source = gen_compile_arg(spec, _addmm_fwd)[0]
-        self.assertEqual(source.attrs[(4,)], [["tt.divisibility", 8]])
-        self.assertEqual(source.attrs[(5,)], [["tt.divisibility", 16]])
-        self.assertNotIn((0,), source.attrs)
-        self.assertNotIn((6,), source.attrs)
-        self.assertNotIn((15,), source.attrs)
-        self.assertEqual(source.constants[(15,)], 64)
 
     def test_signature_translated_by_param_name(self) -> None:
         """spec.signature[idx] → ASTSource.signature[param_name_at_idx]."""
         spec = KernelSpec(
             signature={0: "*fp32", 4: "i32", 5: "i32", 6: "i32"},
             constants={},
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
         )
         ast_source = gen_compile_arg(spec, _addmm_fwd)[0]
         # _addmm_fwd's first param is x_ptr; index 4-6 are M/N/K.
@@ -234,45 +188,17 @@ class GenCompileArgTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp32"},
             constants={15: 64},  # BLOCK_M
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
         )
         ast_source = gen_compile_arg(spec, _addmm_fwd)[0]
         self.assertEqual(ast_source.signature["BLOCK_M"], "constexpr")
-        self.assertEqual(ast_source.constants[(15,)], 64)
-
-    def test_divisible_by_16_emits_divisibility_attr(self) -> None:
-        """Each idx in spec.divisible_by_16 gets a (idx,) → tt.divisibility=16 entry."""
-        spec = KernelSpec(
-            signature={0: "*fp32", 1: "*fp32"},
-            constants={},
-            divisible_by_16={0, 1},
-            divisible_by_8=set(),
-        )
-        ast_source = gen_compile_arg(spec, _addmm_fwd)[0]
-        for idx in (0, 1):
-            self.assertIn((idx,), ast_source.attrs)
-            self.assertEqual(ast_source.attrs[(idx,)], [["tt.divisibility", 16]])
-
-    def test_constexpr_omits_runtime_divisibility_attr(self) -> None:
-        """A constexpr keeps its value but has no runtime argument attribute."""
-        spec = KernelSpec(
-            signature={0: "*fp32"},
-            constants={15: 64},  # BLOCK_M
-            divisible_by_16={0, 15},
-            divisible_by_8={0, 15},
-        )
-        ast_source = gen_compile_arg(spec, _addmm_fwd)[0]
-
-        self.assertIn((0,), ast_source.attrs)
-        self.assertNotIn((15,), ast_source.attrs)
         self.assertEqual(ast_source.constants[(15,)], 64)
 
     def test_pointer_range_32_emits_pointer_range_attr(self) -> None:
         """pointer_range_32 idx gets tt.pointer_range=32, merged with divisibility."""
         spec = _make_kernel_spec(
             signature={0: "*fp32", 1: "*fp32"},
-            divisible_by_16={0},
+            divisibility={0: 16},
             pointer_range_32={0, 1},
         )
         ast_source = gen_compile_arg(spec, _addmm_fwd)[0]
@@ -295,8 +221,7 @@ def _gluon_copy_spec() -> KernelSpec:
     return KernelSpec(
         signature={0: "*fp16", 1: "*fp16"},
         constants={2: 256},
-        divisible_by_16={0, 1},
-        divisible_by_8=set(),
+        divisibility={0: 16, 1: 16},
     )
 
 
@@ -311,8 +236,7 @@ class GenCompileArgGluonTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp32"},
             constants={},
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
         )
         self.assertIs(type(gen_compile_arg(spec, _addmm_fwd)[0]), ASTSource)
 
@@ -330,6 +254,24 @@ class GenCompileArgGluonTest(unittest.TestCase):
         self.assertGreater(len(kernel.asm["hsaco"]), 0)
 
 
+class KernelSpecTest(unittest.TestCase):
+    @parameterized.expand(
+        [
+            ("constant", {2: 16}, "not a runtime arg"),
+            ("pointer_div8", {0: 8}, "only 16 is allowed"),
+        ]
+    )
+    def test_rejects_invalid_divisibility(
+        self, _name: str, divisibility: Dict[int, Divisibility], error: str
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, error):
+            KernelSpec(
+                signature={0: "*fp16", 1: "i32"},
+                constants={2: 64},
+                divisibility=divisibility,
+            )
+
+
 class ValidateConvertedSpecsTest(unittest.TestCase):
     """Tests for _validate_converted_specs()."""
 
@@ -337,7 +279,7 @@ class ValidateConvertedSpecsTest(unittest.TestCase):
         spec = _make_kernel_spec(
             signature={0: "*fp32", 2: "i32"},
             constants={3: 64},
-            divisible_by_16={0},
+            divisibility={0: 16},
         )
         # Should not raise; method returns None.
         self.assertIsNone(
@@ -348,8 +290,6 @@ class ValidateConvertedSpecsTest(unittest.TestCase):
         [
             ("signature_too_large", {"signature": {0: "*fp32", 99: "i32"}}),
             ("constants_too_large", {"constants": {42: 64}}),
-            ("divisible_by_16_too_large", {"divisible_by_16": {5}}),
-            ("divisible_by_8_too_large", {"divisible_by_8": {7}}),
             ("pointer_range_32_too_large", {"pointer_range_32": {4}}),
             ("signature_negative", {"signature": {-1: "*fp32"}}),
         ]
@@ -677,8 +617,13 @@ class ConvertSpecsPointerRange32Test(unittest.TestCase):
         ]
         unit = OpsUnit.from_raw_specs(base_specs, self._HIP)
         self.assertEqual(
-            [(s.pointer_range_32, s.divisible_by_16) for s in unit.specs],
-            [({0}, {0, 1}), (set(), {0, 1}), ({0}, {0}), (set(), {0})],
+            [(s.pointer_range_32, s.divisibility) for s in unit.specs],
+            [
+                ({0}, {0: 16, 1: 16}),
+                (set(), {0: 16, 1: 16}),
+                ({0}, {0: 16}),
+                (set(), {0: 16}),
+            ],
         )
 
     @parameterized.expand(
@@ -831,8 +776,7 @@ class DedupSpecsTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp32"},
             constants={1: 64},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
         )
         result = _dedup_specs([spec, spec, spec])
         self.assertEqual(len(result), 1)
@@ -842,14 +786,12 @@ class DedupSpecsTest(unittest.TestCase):
         spec_a = KernelSpec(
             signature={0: "*fp32"},
             constants={1: 64},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
         )
         spec_b = KernelSpec(
             signature={0: "*fp16"},
             constants={1: 128},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
         )
         result = _dedup_specs([spec_a, spec_b])
         self.assertEqual(len(result), 2)
@@ -879,8 +821,7 @@ class SpecConsistencyTest(unittest.TestCase):
         unit = OpsUnit.from_raw_specs([{"signature": sig}], GPUTarget("cuda", 90, 32))
         spec = unit.specs[0]
 
-        self.assertEqual(spec.divisible_by_16, constraints.divisible_by_16)
-        self.assertEqual(spec.divisible_by_8, constraints.divisible_by_8)
+        self.assertEqual(spec.divisibility, {0: 16, 2: 16})
         self.assertEqual(unit.optional, constraints.optional_args)
 
     def test_signature_constraints_fields_covered(self) -> None:
@@ -893,8 +834,8 @@ class SpecConsistencyTest(unittest.TestCase):
         consumed_during_conversion = {"none_args", "has_fp8", "equal_to_1"}
 
         field_mapping = {
-            "divisible_by_16": "divisible_by_16",
-            "divisible_by_8": "divisible_by_8",
+            "divisible_by_16": "divisibility",
+            "divisible_by_8": "divisibility",
             "optional_args": "optional",
         }
 
@@ -991,12 +932,8 @@ class AutotuneAttrsTest(unittest.TestCase):
 
     def test_kernel_spec_autotune_is_per_instance(self) -> None:
         """Guard the default-factory: each KernelSpec must own its AutotuneAttrs."""
-        a = KernelSpec(
-            signature={}, constants={}, divisible_by_16=set(), divisible_by_8=set()
-        )
-        b = KernelSpec(
-            signature={}, constants={}, divisible_by_16=set(), divisible_by_8=set()
-        )
+        a = KernelSpec(signature={}, constants={}, divisibility={})
+        b = KernelSpec(signature={}, constants={}, divisibility={})
         self.assertIsNot(a.autotune, b.autotune)
 
 
@@ -1298,8 +1235,7 @@ class AutotuneSpecsTest(unittest.TestCase):
         base_spec = KernelSpec(
             signature={0: "*fp32", 4: "i32", 5: "i32", 6: "i32"},
             constants={19: 0},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
         )
         func = self._make_mock_autotuner()
         result = _autotune_specs(
@@ -1313,15 +1249,13 @@ class AutotuneSpecsTest(unittest.TestCase):
             KernelSpec(
                 signature={0: "*fp32", 4: "i32", 5: "i32", 6: "i32"},
                 constants={15: 64, 16: 32, 17: 32, 18: 8, 19: 0},
-                divisible_by_16={0},
-                divisible_by_8=set(),
+                divisibility={0: 16},
                 autotune=AutotuneAttrs(num_warps=2, num_stages=5),
             ),
             KernelSpec(
                 signature={0: "*fp32", 4: "i32", 5: "i32", 6: "i32"},
                 constants={15: 32, 16: 64, 17: 32, 18: 8, 19: 0},
-                divisible_by_16={0},
-                divisible_by_8=set(),
+                divisibility={0: 16},
                 autotune=AutotuneAttrs(num_warps=4, num_stages=3),
             ),
         ]
@@ -1401,8 +1335,7 @@ class AutotuneSpecsTest(unittest.TestCase):
         base = KernelSpec(
             signature={0: "*fp32"},
             constants={},
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
         )
         [tuned] = _autotune_specs(
             func,
@@ -1459,8 +1392,7 @@ class AutotuneSpecsCrossProductBugTest(unittest.TestCase):
                 5: "i32",
             },
             constants={N_BLOCK_IDX: 64},
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
         )
         base_large_n = KernelSpec(
             signature={
@@ -1472,8 +1404,7 @@ class AutotuneSpecsCrossProductBugTest(unittest.TestCase):
                 5: "i32",
             },
             constants={N_BLOCK_IDX: 1024},
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
         )
 
         func = self._make_mock_autotuner()
@@ -1778,8 +1709,7 @@ class OpsUnitDropOversizeSpecsTest(unittest.TestCase):
             KernelSpec(
                 signature={0: "*fp32"},
                 constants={1: 16, 2: 64 * (i + 1)},
-                divisible_by_16=set(),
-                divisible_by_8=set(),
+                divisibility={},
                 autotune=AutotuneAttrs(num_warps=4, num_stages=3),
             )
             for i in range(n)
@@ -1842,8 +1772,7 @@ class OpsUnitDropOversizeSpecsTest(unittest.TestCase):
                 KernelSpec(
                     signature={0: "*fp32"},
                     constants={},
-                    divisible_by_16=set(),
-                    divisible_by_8=set(),
+                    divisibility={},
                     autotune=AutotuneAttrs(),
                 )
             ],

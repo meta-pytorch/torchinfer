@@ -55,7 +55,7 @@ import logging
 import sys
 import typing
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, NotRequired, TypedDict
+from typing import Any, Callable, ClassVar, Literal, NotRequired, TypedDict
 
 import torch
 
@@ -73,7 +73,7 @@ from aot_tensor.compile.spec_conversion import (
 from aot_tensor.compile.triton.compat import hip_option_default
 from aot_tensor.compile.triton.utils import cfg_constexpr_keys, unwrap_to_jit
 from triton import knobs
-from triton.backends.compiler import BaseBackend, GPUTarget
+from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import ASTSource, max_shared_mem
 from triton.runtime.jit import JITFunction
 
@@ -233,6 +233,10 @@ def compute_autotune_param_names(
     return list(constexpr_keys) + [f.name for f in autotune_fields]
 
 
+# What AOT-T emits; ``tt.divisibility`` itself takes any int.
+Divisibility = Literal[16, 8]
+
+
 @dataclass
 class KernelSpec:
     """A single compilation variant for a kernel.
@@ -249,10 +253,9 @@ class KernelSpec:
             bare literals (128, ``"leaky_relu"``), absent optional tensors
             (``None``), equal-to-1 specializations, and autotuner-promoted
             constexprs (``BLOCK_M=64``).
-        divisible_by_16: Indices whose values are 16-byte aligned (pointers)
-            or multiples of 16 (scalars).
-        divisible_by_8: Indices whose scalar values are multiples of 8
-            (pointer alignment is always ≥16, so meaningless for pointers).
+        divisibility: Runtime arg idx → ``tt.divisibility``: the pointer's
+            byte alignment or the scalar's value is a multiple of it.
+            Keys are a subset of ``signature``; pointers only get 16.
         autotune: B values picked by the autotuner; see ``AutotuneAttrs``.
         pointer_range_32: AMD only. Pointer indices compiled with
             ``tt.pointer_range=32`` (enables buffer loads/stores); guarded at
@@ -261,13 +264,21 @@ class KernelSpec:
 
     signature: dict[int, str]
     constants: dict[int, Any]
-    divisible_by_16: set[int]
-    divisible_by_8: set[int]
+    divisibility: dict[int, Divisibility]
     autotune: AutotuneAttrs = dataclasses.field(default_factory=AutotuneAttrs)
     pointer_range_32: set[int] = dataclasses.field(default_factory=set)
     # Optional provenance (e.g. a kernel-foundry Template rung name),
     # carried from collection into the generated selector as a comment.
     label: str | None = None
+
+    def __post_init__(self) -> None:
+        for i, d in self.divisibility.items():
+            if i not in self.signature:
+                raise ValueError(f"divisibility arg {i} is not a runtime arg")
+            if self.signature[i].startswith("*") and d != 16:
+                raise ValueError(
+                    f"divisibility arg {i} is a pointer, only 16 is allowed"
+                )
 
 
 @dataclass
@@ -432,18 +443,12 @@ def gen_compile_arg(
             new_constants[(idx,)] = spec.constants[idx]
             new_signature[param] = "constexpr"
 
-    # Constexprs get no attrs: they are not runtime args, and upstream Triton
-    # applies each attr at the current runtime-arg position, so an attr on a
-    # constexpr lands on the next runtime arg or past the last one.
-    # parse_attr("D") returns a fresh [["tt.divisibility", 16]] each call.
-    new_attrs = {
-        (idx,): BaseBackend.parse_attr("D")
-        for idx in spec.divisible_by_16
-        if idx not in spec.constants
+    # ``divisibility`` keys are runtime args (checked in ``KernelSpec``):
+    # upstream Triton applies each attr at the current runtime-arg position,
+    # so an attr on a constexpr would land on the next runtime arg.
+    new_attrs: dict[tuple[int], list[list[str | int]]] = {
+        (idx,): [["tt.divisibility", d]] for idx, d in spec.divisibility.items()
     }
-    for idx in spec.divisible_by_8 - spec.divisible_by_16 - spec.constants.keys():
-        if not spec.signature[idx].startswith("*"):
-            new_attrs[(idx,)] = [["tt.divisibility", 8]]
     for idx in spec.pointer_range_32:
         new_attrs.setdefault((idx,), []).append(["tt.pointer_range", 32])
 
@@ -555,11 +560,7 @@ def _check_arg_indices_in_range(
         return
     for idx, spec in enumerate(specs):
         all_indices = (
-            spec.signature.keys()
-            | spec.constants.keys()
-            | spec.divisible_by_16
-            | spec.divisible_by_8
-            | spec.pointer_range_32
+            spec.signature.keys() | spec.constants.keys() | spec.pointer_range_32
         )
         for i in all_indices:
             if not 0 <= i < num_params:
@@ -799,8 +800,14 @@ def _convert_raw_specs(
         spec = KernelSpec(
             signature=signature,
             constants=constants,
-            divisible_by_16=constraints.divisible_by_16,
-            divisible_by_8=constraints.divisible_by_8,
+            divisibility={
+                i: 16 if i in constraints.divisible_by_16 else 8
+                for i in signature
+                if i in constraints.divisible_by_16
+                or (
+                    i in constraints.divisible_by_8 and not signature[i].startswith("*")
+                )
+            },
             label=raw_label if isinstance(raw_label, str) else None,
         )
 
@@ -837,9 +844,8 @@ def _order_by_specificity(specs: list[KernelSpec]) -> list[KernelSpec]:
     """
 
     def int_weight(spec: KernelSpec) -> int:
-        hinted = spec.divisible_by_16 | spec.divisible_by_8
         return sum(
-            _INT_WIDTH_RANK[dtype] + (0 if i in hinted else 2)
+            _INT_WIDTH_RANK[dtype] + (0 if i in spec.divisibility else 2)
             for i, dtype in spec.signature.items()
             if dtype in _INT_WIDTH_RANK
         )

@@ -199,8 +199,18 @@ class CompilerTest(unittest.TestCase):
                         19: 0,  # ALLOW_TF32
                         20: 1,  # BROADCAST_Y
                     },
-                    divisible_by_16={0, 1, 2, 3, 5, 6, 7, 9, 11, 13},
-                    divisible_by_8={5, 6, 7, 9, 11, 13},
+                    divisibility={
+                        0: 16,
+                        1: 16,
+                        2: 16,
+                        3: 16,
+                        5: 16,
+                        6: 16,
+                        7: 16,
+                        9: 16,
+                        11: 16,
+                        13: 16,
+                    },
                     autotune=AutotuneAttrs(
                         num_warps=2,
                         num_stages=5,
@@ -904,8 +914,7 @@ class GenKernelNameTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp32", 1: "i32"},
             constants={2: 64},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
             autotune=AutotuneAttrs(num_warps=4, num_stages=3),
         )
         name = gen_kernel_name(_addmm_fwd, spec, cc, AutotuneAttrs.fields_for("cuda"))
@@ -926,8 +935,7 @@ class GenKernelNameTest(unittest.TestCase):
             # pointer (0) and on scalars AFTER the fold gap (4, 5).
             signature={0: "*fp16", 3: "i32", 4: "i32", 5: "i32"},
             constants={1: 1, 2: 1},
-            divisible_by_16={0, 4, 5},
-            divisible_by_8=set(),
+            divisibility={0: 16, 4: 16, 5: 16},
             autotune=AutotuneAttrs(),
         )
         name = gen_kernel_name(_addmm_fwd, spec, 90, AutotuneAttrs.fields_for("cuda"))
@@ -945,12 +953,11 @@ class GenKernelNameTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp16", 3: "i32"},
             constants={1: 1, 2: 1},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
             autotune=AutotuneAttrs(),
         )
         fields = AutotuneAttrs.fields_for("cuda")
-        distinct = dataclasses.replace(spec, divisible_by_16={0, 3})
+        distinct = dataclasses.replace(spec, divisibility={0: 16, 3: 16})
         # Distinct specs -> distinct names -> no raise.
         validate_unique_kernel_names(_addmm_fwd, [spec, distinct], 90, fields)
         with self.assertRaisesRegex(RuntimeError, "kernel name collision"):
@@ -966,8 +973,7 @@ class GenKernelNameTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp32", 1: "i32"},
             constants={2: 64},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
             autotune=AutotuneAttrs(
                 num_warps=8,
                 num_stages=4,
@@ -1122,8 +1128,7 @@ class BuildArgDescriptorsTest(unittest.TestCase):
                 KernelSpec(
                     signature={0: "*fp32", 1: "i32"},
                     constants={2: 64},
-                    divisible_by_16={0},
-                    divisible_by_8=set(),
+                    divisibility={0: 16},
                 )
             ],
         )
@@ -1160,8 +1165,7 @@ class BuildArgDescriptorsTest(unittest.TestCase):
                 KernelSpec(
                     signature={0: "*fp32", 1: "*fp32"},
                     constants={},
-                    divisible_by_16=set(),
-                    divisible_by_8=set(),
+                    divisibility={},
                 )
             ],
         )
@@ -1192,8 +1196,7 @@ class BuildArgDescriptorsTest(unittest.TestCase):
                 KernelSpec(
                     signature={0: "*fp32"},
                     constants={},
-                    divisible_by_16=set(),
-                    divisible_by_8=set(),
+                    divisibility={},
                 )
             ],
         )
@@ -1217,8 +1220,7 @@ class BuildArgDescriptorsTest(unittest.TestCase):
                 KernelSpec(
                     signature={0: "*fp32", 1: "fp32"},
                     constants={2: True},
-                    divisible_by_16=set(),
-                    divisible_by_8=set(),
+                    divisibility={},
                 )
             ],
         )
@@ -1244,15 +1246,13 @@ class OptionalTensorCodegenTest(unittest.TestCase):
                 KernelSpec(
                     signature={0: "*fp32", 1: "i32", 2: "*fp32"},
                     constants={3: 64},
-                    divisible_by_16={0, 2},
-                    divisible_by_8=set(),
+                    divisibility={0: 16, 2: 16},
                 ),
                 # Spec with optional tensor absent
                 KernelSpec(
                     signature={0: "*fp32", 1: "i32"},
                     constants={2: None, 3: 64},
-                    divisible_by_16={0},
-                    divisible_by_8=set(),
+                    divisibility={0: 16},
                 ),
             ],
         )
@@ -1435,14 +1435,12 @@ class IntWidthCodegenTest(unittest.TestCase):
                 KernelSpec(
                     signature={0: "*fp32", 1: "i32"},
                     constants={2: 64},
-                    divisible_by_16={0},
-                    divisible_by_8=set(),
+                    divisibility={0: 16},
                 ),
                 KernelSpec(
                     signature={0: "*fp32", 1: "i64"},
                     constants={2: 64},
-                    divisible_by_16={0},
-                    divisible_by_8=set(),
+                    divisibility={0: 16},
                 ),
             ],
         )
@@ -1480,8 +1478,7 @@ class PointerRange32CodegenTest(unittest.TestCase):
         tagged = KernelSpec(
             signature={0: "*fp32", 1: "i32"},
             constants={2: 64},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
             pointer_range_32={0},
         )
         return OpsUnit(
@@ -1539,6 +1536,37 @@ class PointerRange32CodegenTest(unittest.TestCase):
         desc_by_idx = {d.index: d for d in build_arg_descriptors(_kernel, unit)}
         with self.assertRaisesRegex(ValueError, f"pointer_range_32 arg {idx}"):
             spec_guards(spec, desc_by_idx, AutotuneAttrs.fields_for("hip"))
+
+    def test_spec_guards_one_divisibility_guard_per_arg(self) -> None:
+        """A div16 scalar gets only ``% 16``; guards follow arg order."""
+
+        @triton.jit
+        def _kernel(x, M, N, BLK: tl.constexpr) -> None:  # noqa: N802
+            pass
+
+        spec = KernelSpec(
+            signature={0: "*fp16", 1: "i64", 2: "i32"},
+            constants={3: 64},
+            divisibility={0: 16, 1: 8, 2: 16},
+        )
+        unit = OpsUnit(
+            cc=80,
+            optional=set(),
+            pointer_args={0},
+            scalar_dtypes={1: "i64", 2: "i32"},
+            constant_types={3: int},
+            specs=[spec],
+        )
+        desc_by_idx = {d.index: d for d in build_arg_descriptors(_kernel, unit)}
+        guards = spec_guards(spec, desc_by_idx, AutotuneAttrs.fields_for("cuda"))
+        self.assertEqual(
+            [g.cond for g in guards if " % " in g.cond],
+            [
+                "(((uintptr_t)x.value().data_ptr()) % 16) == 0",
+                "(M % 8) == 0",
+                "(N % 16) == 0",
+            ],
+        )
 
 
 @triton.jit
@@ -1633,8 +1661,9 @@ class SelectorDtypeReadsTest(unittest.TestCase):
                 KernelSpec(
                     signature=dict(sorted(signature.items())),
                     constants=constants,
-                    divisible_by_16=div16 | ({4} if m_div else set()),
-                    divisible_by_8={4} if m_div else set(),
+                    divisibility=dict.fromkeys(
+                        sorted(div16 | ({4} if m_div else set())), 16
+                    ),
                     autotune=AutotuneAttrs(num_warps=nw, num_stages=2),
                 )
             )
@@ -1764,8 +1793,7 @@ class SelectorDtypeReadsTest(unittest.TestCase):
                 KernelSpec(
                     signature={0: "*fp32", 1: "i32"},
                     constants={2: 64},
-                    divisible_by_16=set(),
-                    divisible_by_8=set(),
+                    divisibility={},
                 )
             ],
         )
@@ -1798,8 +1826,7 @@ class SelectorGuardAliasesTest(unittest.TestCase):
         base = KernelSpec(
             signature={0: "*fp32", 1: "i32"},
             constants={2: 64},
-            divisible_by_16={0},
-            divisible_by_8=set(),
+            divisibility={0: 16},
         )
         return OpsUnit(
             cc=90,
@@ -1978,8 +2005,7 @@ class GenLauncherLevel1Test(unittest.TestCase):
         return KernelSpec(
             signature={0: "*fp32", 1: "*fp32", 2: "i32"},
             constants={3: 1024},
-            divisible_by_16={0, 1},
-            divisible_by_8=set(),
+            divisibility={0: 16, 1: 16},
             autotune=AutotuneAttrs(num_warps=4, num_stages=3),
         )
 

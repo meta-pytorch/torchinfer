@@ -285,21 +285,15 @@ def gen_kernel_name(
         )
     ]
     # See kernel_suffix in triton/compiler/code_generator.py.
-    # ``spec.signature`` is keyed by ORIGINAL arg indices (constants
-    # excluded), and the divisibility sets are in that same space -- so
-    # iterate the KEYS. The previous ``enumerate(...)`` tested the dict
-    # POSITION instead, garbling the specialization suffix whenever folded
-    # args preceded a marked one: names misdescribed their cubins, and two
-    # variant specs differing only in marks past the fold boundary could
-    # COLLIDE on name (aliasing each other's cubin files). Purely a naming
-    # bug -- the compiled attrs were always correct (P2467214344).
+    # ``spec.signature`` is keyed by original arg indices (constants
+    # excluded), the same space as ``divisibility``, so iterate the keys, not
+    # dict positions: positions would shift past folded args and let two
+    # variants collide on name (P2467214344).
     suffix = ""
     for i in spec.signature:
         suffix += str(i)
-        if i in spec.divisible_by_16:
-            suffix += "d"
-        if i in spec.divisible_by_8:
-            suffix += "e"
+        if i in spec.divisibility:
+            suffix += {16: "d", 8: "e"}[spec.divisibility[i]]
         if i in spec.pointer_range_32:
             suffix += "s"
     return "_".join([name, cc_str, sig, const] + autotune_configs + [suffix])
@@ -732,38 +726,17 @@ def _autotune_guards(
     return guards
 
 
-def _divisible_by_16_guards(
+def _divisibility_guards(
     spec: KernelSpec,
     desc_by_idx: dict[int, ArgDescriptor],
 ) -> list[Guard]:
     guards = []
-    for i in spec.divisible_by_16:
+    for i, d in spec.divisibility.items():
         arg = desc_by_idx[i].name
-        if i in spec.signature:
-            if spec.signature[i].startswith("*"):
-                guards.append(
-                    Guard(f"(((uintptr_t){arg}.value().data_ptr()) % 16) == 0")
-                )
-            else:
-                guards.append(Guard(f"({arg} % 16) == 0"))
-        elif i in spec.constants:
-            assert (spec.constants[i] % 16) == 0
-    return guards
-
-
-def _divisible_by_8_guards(
-    spec: KernelSpec,
-    desc_by_idx: dict[int, ArgDescriptor],
-) -> list[Guard]:
-    guards = []
-    for i in spec.divisible_by_8:
-        arg = desc_by_idx[i].name
-        if i in spec.signature:
-            # divisible_by_8 is only applied to int
-            if not spec.signature[i].startswith("*"):
-                guards.append(Guard(f"({arg} % 8) == 0"))
-        elif i in spec.constants:
-            assert (spec.constants[i] % 8) == 0
+        if spec.signature[i].startswith("*"):
+            guards.append(Guard(f"(((uintptr_t){arg}.value().data_ptr()) % {d}) == 0"))
+        else:
+            guards.append(Guard(f"({arg} % {d}) == 0"))
     return guards
 
 
@@ -801,8 +774,7 @@ def spec_guards(
         *_narrowing_guards(spec, desc_by_idx),
         *_constant_guards(spec, desc_by_idx),
         *_autotune_guards(spec, autotune_fields, guard_aliases),
-        *_divisible_by_16_guards(spec, desc_by_idx),
-        *_divisible_by_8_guards(spec, desc_by_idx),
+        *_divisibility_guards(spec, desc_by_idx),
         *_pointer_range_32_guards(spec, desc_by_idx),
     ]
 

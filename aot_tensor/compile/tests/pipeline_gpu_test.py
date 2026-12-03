@@ -82,8 +82,18 @@ class CompileSpecsParallelTest(unittest.TestCase):
                     19: 0,  # ALLOW_TF32
                     20: 1,  # BROADCAST_Y
                 },
-                divisible_by_16={0, 1, 2, 3, 5, 6, 7, 9, 11, 13},
-                divisible_by_8={5, 6, 7, 9, 11, 13},
+                divisibility={
+                    0: 16,
+                    1: 16,
+                    2: 16,
+                    3: 16,
+                    5: 16,
+                    6: 16,
+                    7: 16,
+                    9: 16,
+                    11: 16,
+                    13: 16,
+                },
                 autotune=AutotuneAttrs(
                     num_warps=2,
                     num_stages=5,
@@ -169,8 +179,7 @@ class SpecGenCompileOptionsTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp32", 1: "*fp32", 2: "i32"},
             constants={3: 1024},
-            divisible_by_16={0, 1},
-            divisible_by_8=set(),
+            divisibility={0: 16, 1: 16},
             autotune=AutotuneAttrs(num_warps=8),
         )
         descriptors: list[ArgDescriptor] = [

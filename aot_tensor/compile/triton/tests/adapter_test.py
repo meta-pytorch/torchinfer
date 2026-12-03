@@ -690,8 +690,17 @@ class PerArgRelaxationTest(_ResetStateTest):
             [_ANNOTATED, _RELAXED_M, _INFERRED, _RELAXED_MN, _RELAXED_N],
         )
         self.assertEqual(
-            [s.divisible_by_16 for s in self._dispatch_order()],
-            [{0, 1, 2, 3, 4}, {0, 1, 3, 4}, {0, 1, 2, 4}, {0, 1, 4}, {0, 1}],
+            [s.divisibility for s in self._dispatch_order()],
+            [
+                dict.fromkeys(idx, 16)
+                for idx in (
+                    [0, 1, 2, 3, 4],
+                    [0, 1, 3, 4],
+                    [0, 1, 2, 4],
+                    [0, 1, 4],
+                    [0, 1],
+                )
+            ],
         )
 
 
@@ -767,11 +776,11 @@ class IntSpecializationTest(_ResetStateTest):
         specs = get_kernel_specs(TritonAdapter.name)[_MUL_DROPOUT_KERNEL].specs
         unit = OpsUnit.from_raw_specs(specs, GPUTarget("cuda", 80, 32))
         self.assertEqual(
-            [(s.signature[5], s.divisible_by_16) for s in unit.specs],
+            [(s.signature[5], s.divisibility) for s in unit.specs],
             [
-                ("i32", {0, 1, 2, 3, 5, 6, 7}),
-                ("i32", {0, 1, 2, 3}),
-                ("i64", {0, 1, 2, 3}),
+                ("i32", dict.fromkeys([0, 1, 2, 3, 5, 6, 7], 16)),
+                ("i32", dict.fromkeys([0, 1, 2, 3], 16)),
+                ("i64", dict.fromkeys([0, 1, 2, 3], 16)),
             ],
         )
 

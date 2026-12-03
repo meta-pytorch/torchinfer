@@ -37,8 +37,7 @@ class SpecGenTest(unittest.TestCase):
         return KernelSpec(
             signature={0: "*fp32"},
             constants={1: 16, 2: 1024},
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
             autotune=AutotuneAttrs(),
         )
 
@@ -220,8 +219,7 @@ class CompileToCppSelectorGuardAliasesTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp32"},
             constants={},
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
         )
         kept = dataclasses.replace(spec, autotune=AutotuneAttrs(num_warps=8))
         fields = AutotuneAttrs.fields_for("hip")
@@ -294,8 +292,7 @@ class CompileToCppEncodingTest(unittest.TestCase):
         spec = KernelSpec(
             signature={0: "*fp32"},
             constants={},
-            divisible_by_16=set(),
-            divisible_by_8=set(),
+            divisibility={},
         )
         unit = OpsUnit(
             cc="90",
