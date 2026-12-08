@@ -76,6 +76,7 @@ def compile_specs_parallel(
     import_module: Callable[[str], ModuleType],
     descriptors: list[ArgDescriptor],
     compile_options: Mapping[str, Any] | None = None,
+    amd_static_lds: bool = False,
 ) -> list[tuple[str, int]]:
     """Compile kernel specs in parallel; return per-spec ``(code, shared)``.
 
@@ -95,6 +96,7 @@ def compile_specs_parallel(
                 import_module,
                 descriptors,
                 compile_options,
+                amd_static_lds,
             )
             for spec in specs
         ]
@@ -111,6 +113,7 @@ def compile_specs_parallel(
                     import_module,
                     descriptors,
                     compile_options,
+                    amd_static_lds,
                 ),
                 specs,
             )
@@ -130,6 +133,7 @@ def spec_gen(
     import_module: Callable[[str], ModuleType],
     descriptors: list[ArgDescriptor],
     compile_options: Mapping[str, Any] | None = None,
+    amd_static_lds: bool = False,
 ) -> tuple[str, int]:
     """Compile one spec; return ``(cubin+loader+launcher, metadata.shared)``.
 
@@ -173,6 +177,7 @@ def spec_gen(
             spec,
             descriptors,
             gpu_target.backend,
+            amd_static_lds,
         ),
     ]
     return "".join(out), metadata_shared
@@ -212,6 +217,7 @@ def compile_to_cpp(
     op_namespace: str,
     compile_options: Mapping[str, Any] | None = None,
     selector_guard_aliases: SelectorGuardAliasProvider | None = None,
+    amd_static_lds: bool = False,
 ) -> None:
     """Compile a Triton kernel into .cpp, .h, _torch_op.cpp, _meta.py files.
 
@@ -233,6 +239,9 @@ def compile_to_cpp(
             kernel during spec collection.
         selector_guard_aliases: optional extra values the selector's autotune
             guards accept (see ``SelectorGuardAliasProvider``).
+        amd_static_lds: whether the Triton allocates AMD LDS statically, so
+            HIP launches of kernels whose code object agrees request no
+            dynamic LDS (see ``TritonCompileConfig.amd_static_lds``).
     """
     tuned_func = func if is_autotuner(func) else None
     # pyre-ignore[6]: Attributes verified by is_autotuner
@@ -298,6 +307,7 @@ def compile_to_cpp(
         import_module,
         descriptors,
         compile_options,
+        amd_static_lds,
     )
     unit, filtered_specs = unit.drop_oversize_specs(generated_specs)
     meta_func = tuned_func if tuned_func else func

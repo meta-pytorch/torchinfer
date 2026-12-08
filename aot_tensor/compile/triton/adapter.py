@@ -27,7 +27,10 @@ from aot_tensor.compile.adapter_base import (
 from aot_tensor.compile.compile_state import add_spec, get_kernel_specs, register_active
 from aot_tensor.compile.stable_types import SCALAR_TYPES
 from aot_tensor.compile.triton.codegen import is_non_empty_mapping_of_type
-from aot_tensor.compile.triton.compat import get_kernel_name
+from aot_tensor.compile.triton.compat import (
+    get_kernel_name,
+    upstream_triton_uses_static_lds,
+)
 from aot_tensor.compile.triton.pipeline import (
     compile_to_cpp,
     SelectorGuardAliasProvider,
@@ -493,6 +496,11 @@ class TritonCompileConfig(DslCompileConfig):
     selector_guard_aliases: optional extra values each kernel's selector
         accepts for autotune fields a spec leaves at their default (see
         ``SelectorGuardAliasProvider``). ``None`` (OSS default) adds none.
+    amd_static_lds: whether this Triton allocates AMD LDS statically
+        (triton-lang/triton#12715), so HIP launches request no dynamic LDS for
+        kernels whose code object holds their LDS. ``None`` (OSS default) uses
+        upstream's rule, Triton >= 3.10; set it for a Triton that carries the
+        change under an older version.
     """
 
     auto_tune_cache_overrides: dict[str, AutotuneCache] | None = None
@@ -500,6 +508,7 @@ class TritonCompileConfig(DslCompileConfig):
     drift_check: Callable[[GPUTarget], None] | None = None
     op_namespace: str = DEFAULT_OP_NAMESPACE_PREFIX
     selector_guard_aliases: SelectorGuardAliasProvider | None = None
+    amd_static_lds: bool | None = None
 
 
 def resolve_triton_gpu_target(config: TritonCompileConfig) -> GPUTarget:
@@ -545,6 +554,11 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
 
         kernel_specs = get_kernel_specs(self.name)
         auto_tune_overrides = cfg.auto_tune_cache_overrides or {}
+        amd_static_lds = (
+            upstream_triton_uses_static_lds()
+            if cfg.amd_static_lds is None
+            else cfg.amd_static_lds
+        )
         # Stashed for the wrapper stage: generate_wrapper_files runs after the
         # session has exited and has no CompileContext, but the wrapper's
         # torch.ops.<ns>.<name> call must name the same namespace this build
@@ -599,6 +613,7 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
                 default_values=default_values,
                 compile_options=kspec.compile_options,
                 selector_guard_aliases=cfg.selector_guard_aliases,
+                amd_static_lds=amd_static_lds,
             )
 
             shared_library = build_triton_aot_extension(

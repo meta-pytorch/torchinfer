@@ -32,7 +32,11 @@ from aot_tensor.compile.triton.arg_descriptor import (
     PointerArg,
     ScalarArg,
 )
-from aot_tensor.compile.triton.compat import _get_cluster_dims, get_scratch_parameters
+from aot_tensor.compile.triton.compat import (
+    _get_cluster_dims,
+    get_scratch_parameters,
+    hip_launch_shared_bytes,
+)
 from aot_tensor.compile.triton.launch_header import find_launch_header
 from aot_tensor.compile.triton.spec_processing import AutotuneAttrs, KernelSpec, OpsUnit
 from aot_tensor.compile.triton.utils import (
@@ -371,7 +375,9 @@ def gen_launch_args(
     return args
 
 
-def _gen_launch_call(kernel: Any, backend: str, warp_size: int) -> str:
+def _gen_launch_call(
+    kernel: Any, backend: str, warp_size: int, amd_static_lds: bool = False
+) -> str:
     """C++ launch call. Cluster path on cuda emits ``cuLaunchKernelEx`` +
     ``CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION``; otherwise legacy
     ``cuLaunchKernel``. User grid is in *programs* — multiply by
@@ -380,9 +386,12 @@ def _gen_launch_call(kernel: Any, backend: str, warp_size: int) -> str:
 
     Block size and dynamic SMEM come from ``kernel.metadata``: the compiler
     seeds ``num_warps`` from the options and warp specialization overwrites it
-    with the total launched warp count (NVIDIA and AMD).
+    with the total launched warp count (NVIDIA and AMD). On HIP, a kernel whose
+    LDS is static gets no dynamic LDS (see ``hip_launch_shared_bytes``).
     """
     shared = kernel.metadata.shared
+    if backend == "hip":
+        shared = hip_launch_shared_bytes(kernel, amd_static_lds)
     block_x = f"{warp_size} * {kernel.metadata.num_warps}"
     cluster_dims = _get_cluster_dims(kernel)
     if backend != "cuda" or tuple(cluster_dims) == (1, 1, 1):
@@ -434,6 +443,7 @@ def gen_launcher(
     spec: KernelSpec,
     descriptors: list[ArgDescriptor],
     backend: str,
+    amd_static_lds: bool = False,
 ) -> str:
     # Fast path: use compiler-generated Level 1 launcher source when available.
     # This gives us cuLaunchKernelEx, cluster dims, PDL support for free.
@@ -528,7 +538,7 @@ def gen_launcher(
         line.strip() for line in scratch_declarations.splitlines()
     )
     args_str = (",\n" + " " * (_INDENT + _CONT)).join(args)
-    launch_call = _gen_launch_call(kernel, backend, warp_size)
+    launch_call = _gen_launch_call(kernel, backend, warp_size, amd_static_lds)
 
     return _LAUNCHER_LEGACY_TMPL.format(
         kernel_name=kernel_name,

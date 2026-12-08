@@ -2282,6 +2282,12 @@ class GenLauncherLevel1Test(unittest.TestCase):
         self.assertNotIn("triton_launch_test_kernel_0d1d2(", combined)
 
 
+def _amdgcn(static_lds: int) -> dict[str, Any]:
+    """``kernel.asm`` with an AMDGCN listing whose kernel descriptor declares
+    ``static_lds`` bytes of static LDS."""
+    return {"amdgcn": f"\t.amdhsa_group_segment_fixed_size {static_lds}\n"}
+
+
 class GenLauncherClusterTest(unittest.TestCase):
     """Unit coverage for the cluster vs legacy branch in ``gen_launcher``.
 
@@ -2315,22 +2321,28 @@ class GenLauncherClusterTest(unittest.TestCase):
         backend: str = "cuda",
         global_scratch_size: int = 0,
         metadata_num_warps: int | None = None,
+        amd_static_lds: bool = False,
+        asm: dict[str, Any] | None = None,
     ) -> str:
         compiler = CompilerTest()
         spec = compiler._create_mock_unit().specs[0]
         self._spec = spec
+        kernel = self._mock_kernel(
+            cluster_dims,
+            global_scratch_size,
+            metadata_num_warps or spec.autotune.num_warps,
+        )
+        if asm is not None:
+            kernel.asm = asm
         return gen_launcher(
             kernel_name="_addmm_fwd",
             func=compiler._create_mock_func(),
-            kernel=self._mock_kernel(
-                cluster_dims,
-                global_scratch_size,
-                metadata_num_warps or spec.autotune.num_warps,
-            ),
+            kernel=kernel,
             warp_size=32,
             spec=spec,
             descriptors=compiler._create_descriptors(),
             backend=backend,
+            amd_static_lds=amd_static_lds,
         )
 
     @parameterized.expand(
@@ -2364,6 +2376,44 @@ class GenLauncherClusterTest(unittest.TestCase):
         self.assertIn(
             "cuLaunchKernel(func, grid.x, grid.y, grid.z, 32 * 12, 1, 1, 1024,", cpp
         )
+
+    @parameterized.expand(
+        [
+            # Static-LDS Triton (fbTriton beta, upstream >= 3.10): the code
+            # object already holds ``metadata.shared``.
+            ("hip_static_lds", "hip", True, _amdgcn(1024), 0),
+            # Same Triton version without the change (e.g. a 3.9 build that
+            # lacks the backport): no static LDS in the code object.
+            ("hip_gate_on_dynamic_lds", "hip", True, _amdgcn(0), 1024),
+            ("hip_gate_on_partial_static", "hip", True, _amdgcn(512), 1024),
+            ("hip_gate_on_no_amdgcn", "hip", True, {}, 1024),
+            # Older Triton: all of the LDS is dynamic.
+            ("hip_gate_off", "hip", False, _amdgcn(1024), 1024),
+            ("cuda_gate_on", "cuda", True, _amdgcn(1024), 1024),
+            ("cuda", "cuda", False, {}, 1024),
+        ]
+    )
+    def test_legacy_dynamic_smem(
+        self,
+        _name: str,
+        backend: str,
+        amd_static_lds: bool,
+        asm: dict[str, Any],
+        expected: int,
+    ) -> None:
+        cpp = self._gen_for(backend=backend, amd_static_lds=amd_static_lds, asm=asm)
+        num_warps = self._spec.autotune.num_warps
+        self.assertIn(
+            f"cuLaunchKernel(func, grid.x, grid.y, grid.z, 32 * {num_warps}, 1, 1, "
+            f"{expected}, stream, args, NULL);",
+            cpp,
+        )
+
+    def test_cluster_keeps_dynamic_smem(self) -> None:
+        cpp = self._gen_for(
+            cluster_dims=(2, 1, 1), amd_static_lds=True, asm=_amdgcn(1024)
+        )
+        self.assertIn("_launch_config.sharedMemBytes = 1024;", cpp)
 
     def test_hip_global_scratch_is_allocated(self) -> None:
         cpp = self._gen_for(backend="hip", global_scratch_size=128)

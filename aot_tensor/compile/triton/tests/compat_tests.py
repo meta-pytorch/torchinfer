@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 from unittest.mock import MagicMock
 
+from aot_tensor.compile.triton import compat
 from aot_tensor.compile.triton.compat import (
     _get_num_ctas,
     get_kernel_name,
@@ -169,3 +170,32 @@ class GetScratchParametersTest(unittest.TestCase):
             f"constexpr int64_t global_scratch_num_ctas = {expected_num_ctas};",
             declarations,
         )
+
+
+class StaticLdsTest(unittest.TestCase):
+    @parameterized.expand(
+        [("3.9.0", False), ("3.9.0+fb", False), ("3.10.0", True), ("3.11.0", True)]
+    )
+    def test_upstream_rule(self, version: str, expected: bool) -> None:
+        with mock.patch.object(compat, "TRITON_VERSION", version):
+            self.assertEqual(compat.upstream_triton_uses_static_lds(), expected)
+
+    @parameterized.expand(
+        [
+            ("static", True, "  .amdhsa_group_segment_fixed_size 86992\n", 0),
+            ("static_larger", True, ".amdhsa_group_segment_fixed_size 90000", 0),
+            ("dynamic_code_object", True, ".amdhsa_group_segment_fixed_size 0", 86992),
+            ("partial_static", True, ".amdhsa_group_segment_fixed_size 4096", 86992),
+            ("no_descriptor", True, "s_endpgm", 86992),
+            ("no_amdgcn", True, None, 86992),
+            ("gate_off", False, ".amdhsa_group_segment_fixed_size 86992", 86992),
+        ]
+    )
+    def test_hip_launch_shared_bytes(
+        self, _name: str, gate: bool, amdgcn: str | None, expected: int
+    ) -> None:
+        kernel = types.SimpleNamespace(
+            metadata=types.SimpleNamespace(shared=86992),
+            asm={} if amdgcn is None else {"amdgcn": amdgcn},
+        )
+        self.assertEqual(compat.hip_launch_shared_bytes(kernel, gate), expected)

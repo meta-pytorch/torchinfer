@@ -6,6 +6,7 @@ Triton versions.
 """
 
 import math
+import re
 from typing import Any
 
 # Importing triton requires torch at runtime.
@@ -150,3 +151,33 @@ def get_scratch_parameters(
     arg_pointers.append("&profile_scratch")
 
     return ("\n            ".join(declarations), arg_pointers)
+
+
+def upstream_triton_uses_static_lds() -> bool:
+    """Whether upstream Triton allocates AMD LDS statically
+    (triton-lang/triton#12715, Triton 3.10). The default for
+    ``TritonCompileConfig.amd_static_lds``; a Triton that backports the change
+    under an older version sets the config field instead.
+    """
+    return version_gte(TRITON_VERSION, "3.10")
+
+
+_AMDHSA_STATIC_LDS = re.compile(r"\.amdhsa_group_segment_fixed_size\s+(\d+)")
+
+
+def hip_launch_shared_bytes(kernel: Any, amd_static_lds: bool) -> int:
+    """Dynamic LDS bytes for launching a HIP Triton kernel.
+
+    0 when the Triton allocates LDS statically (``amd_static_lds``) and the
+    kernel's own code object agrees: its ``.amdhsa_group_segment_fixed_size``
+    already covers ``metadata.shared``. Otherwise ``metadata.shared``, so a
+    kernel that addresses LDS from the dynamic base still gets all of it.
+    """
+    shared = kernel.metadata.shared
+    if not amd_static_lds or shared == 0:
+        return shared
+    amdgcn = kernel.asm.get("amdgcn")
+    match = _AMDHSA_STATIC_LDS.search(amdgcn) if isinstance(amdgcn, str) else None
+    if match is not None and int(match.group(1)) >= shared:
+        return 0
+    return shared
