@@ -564,6 +564,7 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
         # torch.ops.<ns>.<name> call must name the same namespace this build
         # registers under.
         self._op_namespace = cfg.op_namespace
+        self._compiled_gpu_target = gpu_target
 
         logger.info(f"[AOTT]: compiling {len(kernel_specs)} kernels")
 
@@ -680,6 +681,8 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
             transformer=TritonAOTOperatorTransform(
                 kernel=match,
                 op_namespace=self._op_namespace,
+                gpu_target=getattr(self, "_compiled_gpu_target", None),
+                runtime_target_globals=getattr(node_target, "__globals__", None),
             ),
             compile_path=compile_path,
             package_importer=package_importer,
@@ -755,10 +758,12 @@ class TritonAOTOperatorTransform(ast.NodeTransformer):
         kernel: Any,
         op_namespace: str,
         gpu_target: Optional[GPUTarget] = None,
+        runtime_target_globals: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self._op_namespace: str = op_namespace
         super().__init__()
         self._kernel: Any = kernel
+        self._runtime_target_globals = runtime_target_globals or {}
         self.gpu_target: GPUTarget = gpu_target or driver.active.get_current_target()
         self._kernel_jit_fn: JITFunction[Callable[..., Any]] = unwrap_to_jit(kernel)
         self._kernel_autotuner: Optional[Autotuner] = try_get_autotuner(kernel)
@@ -819,7 +824,64 @@ class TritonAOTOperatorTransform(ast.NodeTransformer):
         node.body = new_body
         return node
 
+    def _is_runtime_target_helper(self, node: ast.expr, module: str, name: str) -> bool:
+        if not isinstance(node, ast.Name):
+            return False
+        helper = self._runtime_target_globals.get(node.id)
+        helper_module = getattr(helper, "__module__", "")
+        if helper_module.startswith("<torch_package"):
+            helper_module = helper_module.split(".", 1)[1]
+        return helper_module == module and getattr(helper, "__name__", None) == name
+
+    def _envelope_attribute(self, node: ast.expr) -> str | None:
+        """``attr`` when ``node`` is ``get_target_envelope().<attr>``."""
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Call)
+            and not node.value.args
+            and not node.value.keywords
+            and self._is_runtime_target_helper(
+                node.value.func,
+                "prime_perf_optimizer.kernel_foundry.configs.envelope",
+                "get_target_envelope",
+            )
+        ):
+            return node.attr
+        return None
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        # Target queries run while collecting/compiling the source launcher.
+        # The generated wrapper runs the already compiled target and must not
+        # serialize the Python envelope implementation, so fold
+        # ``get_target_envelope().vendor == "amd"`` (or ``!=``) and
+        # ``get_target_envelope().key == "gfx950"`` to constants. The callable
+        # is authenticated, including torch.package aliases; same-named
+        # unrelated helpers keep their original AST.
+        if (
+            len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.Eq, ast.NotEq))
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+        ):
+            attribute = self._envelope_attribute(node.left)
+            expected = node.comparators[0].value
+            value = None
+            if attribute == "vendor" and expected == "amd":
+                value = self.gpu_target.backend == "hip"
+            elif attribute == "key" and expected == "gfx950":
+                value = (
+                    self.gpu_target.backend == "hip"
+                    and self.gpu_target.arch == "gfx950"
+                )
+            if value is not None:
+                if isinstance(node.ops[0], ast.NotEq):
+                    value = not value
+                return ast.copy_location(ast.Constant(value), node)
+        return self.generic_visit(node)
+
     def visit_Assign(self, node: ast.Assign) -> ast.Assign:
+        if isinstance(node.value, (ast.Call, ast.Compare)):
+            node.value = self.visit(node.value)
         for target in node.targets:
             if isinstance(target, ast.Name) and isinstance(node.value, ast.Lambda):
                 lambda_node = node.value
