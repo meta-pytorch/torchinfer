@@ -1129,7 +1129,8 @@ def gen_tuner_meta_py(
                     equations.append(f"{arg} == {int(value)}")
                 else:
                     equations.append(f"{arg} == {value}")
-            guard_list.append(f"if {' and '.join(equations)}: return {val}")
+            predicate = " and ".join(equations) or "True"
+            guard_list.append(f"if {predicate}: return {val}")
 
     else:
         # default configs — single spec, use specs[0]
@@ -1223,7 +1224,8 @@ def gen_tuner_meta_cpp(
                 equations.append(f"{arg} == {int(value)}")
             else:
                 equations.append(f"{arg} == {value}")
-        guard_list.append(f"if ({' && '.join(equations)}) return std::make_tuple{val};")
+        predicate = " && ".join(equations) or "true"
+        guard_list.append(f"if ({predicate}) return std::make_tuple{val};")
     guards = ("\n" + " " * _INDENT).join(guard_list)
     name = unwrap_to_jit(func).__name__
     meta = name + "_meta"
