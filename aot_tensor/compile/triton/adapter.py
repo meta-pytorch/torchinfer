@@ -471,6 +471,11 @@ def _warn_if_host_mismatches_target(gpu_target: GPUTarget) -> None:
         )
 
 
+# Folds one comparison in a kernel's source launcher, with the launcher's
+# globals and the GPU target being compiled, to a constant; ``None`` leaves it.
+CompareFolder = Callable[[ast.Compare, Mapping[str, Any], GPUTarget], Optional[bool]]
+
+
 @dataclass(frozen=True)
 class TritonCompileConfig(DslCompileConfig):
     """Triton-specific compile options, threaded via ``CompileContext.dsl_config``.
@@ -496,6 +501,10 @@ class TritonCompileConfig(DslCompileConfig):
     selector_guard_aliases: optional extra values each kernel's selector
         accepts for autotune fields a spec leaves at their default (see
         ``SelectorGuardAliasProvider``). ``None`` (OSS default) adds none.
+    compare_folder: optional ``CompareFolder`` for comparisons in a kernel's
+        source launcher that only the compile target can answer, so the
+        generated wrapper holds a constant instead. ``None`` (OSS default)
+        folds nothing.
     amd_static_lds: whether this Triton allocates AMD LDS statically
         (triton-lang/triton#12715), so HIP launches request no dynamic LDS for
         kernels whose code object holds their LDS. ``None`` (OSS default) uses
@@ -509,6 +518,7 @@ class TritonCompileConfig(DslCompileConfig):
     op_namespace: str = DEFAULT_OP_NAMESPACE_PREFIX
     selector_guard_aliases: SelectorGuardAliasProvider | None = None
     amd_static_lds: bool | None = None
+    compare_folder: CompareFolder | None = None
 
 
 def resolve_triton_gpu_target(config: TritonCompileConfig) -> GPUTarget:
@@ -564,6 +574,8 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
         # torch.ops.<ns>.<name> call must name the same namespace this build
         # registers under.
         self._op_namespace = cfg.op_namespace
+        self._compiled_gpu_target = gpu_target
+        self._compare_folder = cfg.compare_folder
 
         logger.info(f"[AOTT]: compiling {len(kernel_specs)} kernels")
 
@@ -680,6 +692,9 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
             transformer=TritonAOTOperatorTransform(
                 kernel=match,
                 op_namespace=self._op_namespace,
+                gpu_target=getattr(self, "_compiled_gpu_target", None),
+                launcher_globals=getattr(node_target, "__globals__", None),
+                compare_folder=getattr(self, "_compare_folder", None),
             ),
             compile_path=compile_path,
             package_importer=package_importer,
@@ -755,10 +770,14 @@ class TritonAOTOperatorTransform(ast.NodeTransformer):
         kernel: Any,
         op_namespace: str,
         gpu_target: Optional[GPUTarget] = None,
+        launcher_globals: Optional[Mapping[str, Any]] = None,
+        compare_folder: Optional[CompareFolder] = None,
     ) -> None:
         self._op_namespace: str = op_namespace
         super().__init__()
         self._kernel: Any = kernel
+        self._launcher_globals: Mapping[str, Any] = launcher_globals or {}
+        self._compare_folder = compare_folder
         self.gpu_target: GPUTarget = gpu_target or driver.active.get_current_target()
         self._kernel_jit_fn: JITFunction[Callable[..., Any]] = unwrap_to_jit(kernel)
         self._kernel_autotuner: Optional[Autotuner] = try_get_autotuner(kernel)
@@ -819,7 +838,16 @@ class TritonAOTOperatorTransform(ast.NodeTransformer):
         node.body = new_body
         return node
 
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        if self._compare_folder is not None:
+            value = self._compare_folder(node, self._launcher_globals, self.gpu_target)
+            if value is not None:
+                return ast.copy_location(ast.Constant(value), node)
+        return self.generic_visit(node)
+
     def visit_Assign(self, node: ast.Assign) -> ast.Assign:
+        if isinstance(node.value, (ast.Call, ast.Compare)):
+            node.value = self.visit(node.value)
         for target in node.targets:
             if isinstance(target, ast.Name) and isinstance(node.value, ast.Lambda):
                 lambda_node = node.value
