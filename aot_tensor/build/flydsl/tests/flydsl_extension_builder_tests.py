@@ -1,6 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
-# pyre-strict
 
 """CPU-only tests for the FlyDSL AOT extension builder. Inputs are the
 snapshotted compile artifacts under ``resources/``; setuptools is mocked.

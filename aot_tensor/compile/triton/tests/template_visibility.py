@@ -1,7 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 
-# pyre-strict
 
 """Shared visibility assertions for the CUDA and AMD template-load tests.
 

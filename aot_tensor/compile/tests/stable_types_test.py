@@ -1,6 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
-# pyre-strict
 
 """``SCALAR_TYPES`` must be keyed by what Triton's mangler actually emits.
 

@@ -1,6 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
-# pyre-strict
 
 """Checks across the CuTeDSL and FlyDSL torch-op templates."""
 

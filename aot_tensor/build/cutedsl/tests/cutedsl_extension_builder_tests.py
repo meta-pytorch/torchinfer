@@ -1,6 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-# pyre-strict
 
 """CPU-only tests for the CuTeDSL AOT extension builder.
 

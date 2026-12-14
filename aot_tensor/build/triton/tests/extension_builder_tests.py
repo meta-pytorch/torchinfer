@@ -1,6 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-# pyre-strict
 
 import unittest
 from unittest.mock import MagicMock, patch

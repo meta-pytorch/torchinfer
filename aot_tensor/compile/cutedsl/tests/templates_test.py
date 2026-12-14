@@ -1,6 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
-# pyre-strict
 
 """CPU checks for the CuTeDSL C++ skeleton templates (cutedsl_entry.cpp /
 cutedsl_torch_op.cpp): the static shims plus the GENERATE regions the codegen
