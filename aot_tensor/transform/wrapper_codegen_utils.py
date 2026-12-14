@@ -1,5 +1,4 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
-# pyre-strict
 
 """DSL-agnostic helpers shared by the per-DSL wrapper-codegen logic.
 

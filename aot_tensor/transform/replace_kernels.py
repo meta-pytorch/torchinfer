@@ -21,7 +21,6 @@
 
 #!/usr/bin/env python3
 
-# pyre-strict
 
 import importlib.util
 import logging

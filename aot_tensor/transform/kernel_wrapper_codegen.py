@@ -1,6 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
-# pyre-strict
 from typing import Any, Callable
 
 from aot_tensor.compile.compile_state import (

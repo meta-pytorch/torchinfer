@@ -1,5 +1,4 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
-# pyre-strict
 
 
 """Unit tests for the DSL-agnostic wrapper-codegen helpers in
