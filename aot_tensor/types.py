@@ -122,7 +122,7 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 # Spec-collection hook: called with the marker instance + the call's runtime
 # args. Registered on the marker classes by the compile session.
-SpecCollector = Callable[..., None]
+SpecCollector = Callable[..., Callable[[], None] | None]
 
 
 class AOTTMarkerMeta(type):
@@ -273,13 +273,17 @@ class TritonAOT(
         # Read via the class: a function stored as a class attr would otherwise
         # bind ``self`` twice on instance access.
         collector = type(self).spec_collector
-        if collector is not None:
-            collector(self, *args, **kwargs)
+        after_launch = (
+            collector(self, *args, **kwargs) if collector is not None else None
+        )
         if self._compile_options:
             # After the collector, which binds every launch keyword to a kernel
             # parameter.
             kwargs = {**self._active_backend_options(), **kwargs}
-        return self.fn.run(*args, **kwargs)
+        result = self.fn.run(*args, **kwargs)
+        if after_launch is not None:
+            after_launch()
+        return result
 
 
 class CuTeAOT(AOTTMarker, metaclass=AOTTMarkerMeta):

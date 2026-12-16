@@ -70,7 +70,9 @@ class DslSpecStore:
     eager_compiled: dict[Any, Any] = field(default_factory=dict)
 
     def add(self, key: KernelId, spec: Any, hashed_spec: str) -> None:
-        self.kernels.setdefault(key, KernelSpecs()).add(spec, hashed_spec)
+        if key not in self.kernels:
+            self.kernels[key] = self.dsl.kernel_specs_type()
+        self.kernels[key].add(spec, hashed_spec)
 
 
 class DslCompileConfig(ABC):
@@ -137,6 +139,7 @@ class AOTTAdapter(ABC, Generic[TMatch]):
     """
 
     name: str
+    kernel_specs_type: type[KernelSpecs] = KernelSpecs
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)

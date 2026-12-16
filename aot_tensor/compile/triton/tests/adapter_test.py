@@ -3,7 +3,6 @@
 
 import ast
 import importlib
-import pickle
 import re
 import tempfile
 import unittest
@@ -24,12 +23,10 @@ from aot_tensor.compile.tests.mocks import MockAutotuner
 from aot_tensor.compile.triton.adapter import (
     _calls_triton_aot_kernel,
     _collect_triton_spec,
-    _ensure_multi_config_autotuner,
     _extract_default_values,
     _inferred_has_perf_advantage,
     _jit_int_spec,
     _relax_annotation,
-    _resolve_autotune_cache,
     _resolve_call_args,
     _sample_satisfies_annotation,
     _warn_if_host_mismatches_target,
@@ -115,7 +112,7 @@ class TritonSpecStoreTest(_ResetStateTest):
             add_spec(TritonAdapter.name, mock_fn, spec, hash_spec(spec))
 
         kernel_specs = get_kernel_specs(TritonAdapter.name)
-        self.assertIn(mock_fn, kernel_specs)
+        self.assertIsInstance(kernel_specs[mock_fn], TritonAdapter.kernel_specs_type)
         self.assertEqual(len(kernel_specs[mock_fn].specs), expected_specs)
         self.assertEqual(len(kernel_specs[mock_fn].hashes), expected_hashes)
 
@@ -868,92 +865,25 @@ class ResolveCallArgsTest(unittest.TestCase):
         self.assertEqual(call_args["BLOCK_N"], -1)
 
 
-class EnsureMultiConfigAutotunerTest(unittest.TestCase):
-    """Tests for ``_ensure_multi_config_autotuner()``."""
-
-    @staticmethod
-    def _make_config(**overrides: Any) -> triton.Config:
-        base: Dict[str, Any] = {
-            "BLOCK_M": 64,
-            "BLOCK_N": 32,
-            "BLOCK_K": 32,
-            "GROUP_M": 8,
-        }
-        kwargs: Dict[str, Any] = dict(base, **overrides.pop("kwargs", {}))
-        return triton.Config(
-            kwargs,
-            num_warps=overrides.pop("num_warps", 4),
-            num_stages=overrides.pop("num_stages", 3),
-        )
-
-    def test_non_autotuner_is_noop(self) -> None:
-        plain_fn = MagicMock(spec=KernelInterface)
-        self.assertIsNone(_ensure_multi_config_autotuner(plain_fn))
-
-    def test_single_config_is_duplicated(self) -> None:
-        cfg = self._make_config()
-        autotuner = MockAutotuner(configs=[cfg], cache={})
-        _ensure_multi_config_autotuner(autotuner)
-        self.assertEqual(len(autotuner.configs), 2)
-        cfg_a, cfg_b = autotuner.configs
-        self.assertEqual(cfg_a.kwargs, cfg_b.kwargs)
-        self.assertEqual(cfg_a.num_warps, cfg_b.num_warps)
-        self.assertEqual(cfg_a.num_stages, cfg_b.num_stages)
-
-    def test_duplicate_is_a_copy_not_the_same_object(self) -> None:
-        cfg = self._make_config()
-        autotuner = MockAutotuner(configs=[cfg], cache={})
-        _ensure_multi_config_autotuner(autotuner)
-        cfg_a, cfg_b = autotuner.configs
-        self.assertIsNot(cfg_a, cfg_b)
-        self.assertIs(cfg_a, cfg)
-
-    @parameterized.expand([("multi_config", 2), ("zero_configs", 0)])
-    def test_noop_when_not_single_config(self, _name: str, num_configs: int) -> None:
-        """Only a single-Config autotuner is duplicated; 0 or >1 stays unchanged."""
-        cfgs = [self._make_config(num_warps=w) for w in range(num_configs)]
-        autotuner = MockAutotuner(configs=list(cfgs), cache={})
-        _ensure_multi_config_autotuner(autotuner)
-        self.assertEqual(autotuner.configs, cfgs)
-
-    def test_idempotent(self) -> None:
-        autotuner = MockAutotuner(configs=[self._make_config()], cache={})
-        _ensure_multi_config_autotuner(autotuner)
-        snapshot = list(autotuner.configs)
-        _ensure_multi_config_autotuner(autotuner)
-        self.assertEqual(autotuner.configs, snapshot)
-
-    def test_collect_spec_calls_helper_before_infer_spec(self) -> None:
-        """Duplication must happen BEFORE ``infer_spec`` so the very first
-        ``TritonAOT.run`` autotuner invocation sees ``len(configs) == 2``."""
-        call_order: List[str] = []
-
-        def fake_infer_spec(
-            fn: Any,
-            annotations: Dict[str, Any],
-            *args: Any,
-            **kwargs: Any,
-        ) -> Dict[str, List[Any]]:
-            # pyre-ignore[16]
-            call_order.append(f"infer_spec(len_configs={len(fn.configs)})")
-            return {"signature": ["*fp32"]}
-
-        cfg = triton.Config({"BLOCK_M": 64}, num_warps=4, num_stages=3)
-        autotuner = MockAutotuner(configs=[cfg], cache={})
+class SpecCollectionPreservesCandidatesTest(unittest.TestCase):
+    @parameterized.expand([("zero", 0), ("single", 1), ("multiple", 2)])
+    def test_collection_does_not_duplicate_candidates(
+        self, _name: str, count: int
+    ) -> None:
+        configs = [triton.Config({"BLOCK_M": 32 * (i + 1)}) for i in range(count)]
+        autotuner = MockAutotuner(configs=configs, cache={})
         state = get_aott_compile_state()
         state.reset()
+        self.addCleanup(state.reset)
         register_active(TritonAdapter)
-        try:
-            with patch(
-                "aot_tensor.compile.triton.adapter.infer_spec",
-                side_effect=fake_infer_spec,
-            ):
-                _collect_triton_spec(autotuner, {}, ("ignored",), {})
-            self.assertEqual(len(autotuner.configs), 2)
-            self.assertTrue(call_order)
-            self.assertEqual(set(call_order), {"infer_spec(len_configs=2)"})
-        finally:
-            state.reset()
+        with patch(
+            "aot_tensor.compile.triton.adapter.infer_spec",
+            return_value={"signature": ["*fp32"]},
+        ):
+            _collect_triton_spec(autotuner, {}, ("ignored",), {})
+        self.assertIs(autotuner.configs, configs)
+        self.assertEqual(len(autotuner.configs), count)
+        self.assertEqual(autotuner.cache, {})
 
 
 class ExtractDefaultValuesTest(unittest.TestCase):
@@ -1736,26 +1666,3 @@ class TritonAOTDynamoTest(unittest.TestCase):
             lambda x: marker[(1,)](x), backend="eager", fullgraph=True
         )
         self.assertEqual(traced(torch.zeros(1)).item(), 1.0)
-
-
-class _ReducesToEmptyDict(dict):
-    """Pickles and deep-copies to ``{}``, like Triton 3.8's ``_AutotuneCache``."""
-
-    def __reduce__(self) -> tuple[type[dict], tuple[()]]:
-        return (dict, ())
-
-
-class ResolveAutotuneCacheTest(unittest.TestCase):
-    def test_dump_keeps_entries_of_a_cache_that_pickles_to_empty(self) -> None:
-        cache = _ReducesToEmptyDict({(64,): triton.Config({"BLOCK": 64}, num_warps=4)})
-        # @lint-ignore PYTHONPICKLEISBAD
-        self.assertEqual(pickle.loads(pickle.dumps(cache)), {})
-        with tempfile.TemporaryDirectory() as fn_dir:
-            _resolve_autotune_cache(MockAutotuner(cache=cache), "k", fn_dir, {})
-            with open(f"{fn_dir}/k_autotune_cache", "rb") as f:
-                # @lint-ignore PYTHONPICKLEISBAD
-                dumped = pickle.load(f)
-        self.assertEqual(
-            {k: (c.kwargs, c.num_warps) for k, c in dumped.items()},
-            {(64,): ({"BLOCK": 64}, 4)},
-        )

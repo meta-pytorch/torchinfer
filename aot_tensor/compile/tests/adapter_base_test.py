@@ -55,7 +55,7 @@ class DslSpecStoreTest(unittest.TestCase):
     """DslSpecStore.add routes each spec into a per-key KernelSpecs."""
 
     def test_groups_by_key_and_dedups(self) -> None:
-        store = DslSpecStore(dsl=MagicMock())
+        store = DslSpecStore(dsl=MagicMock(kernel_specs_type=KernelSpecs))
         store.add("k1", "s1", "h1")
         store.add("k1", "s1", "h1")  # duplicate collapses
         store.add("k1", "s2", "h2")

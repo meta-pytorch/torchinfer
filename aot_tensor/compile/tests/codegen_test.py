@@ -43,7 +43,6 @@ from aot_tensor.compile.triton.codegen import (
     gen_selector_proto,
     gen_torch_op_params,
     gen_torch_op_schema,
-    gen_tuner_meta_cpp,
     gen_tuner_meta_py,
     generate_header_content,
     generate_kernel_cpp_content,
@@ -247,64 +246,34 @@ class CompilerTest(unittest.TestCase):
         for s in expected_strs:
             self.assertIn(s, result)
 
-    def test_gen_tuner_meta_cpp(self) -> None:
-        """Test that gen_tuner_meta_cpp generates expected C++ tuner function."""
+    def test_meta_renders_string_constexpr(self) -> None:
         func = self._create_mock_tuned_func()
         unit = self._create_mock_unit()
+        value = 'relu"\\path'
+        configs = {(256, 1024): triton.Config({"BLOCK_M": value})}
+        unit.constexpr_keys = ("BLOCK_M",)
+        func.cache = configs
 
-        result = gen_tuner_meta_cpp(
-            func,
-            tuner_fallback=True,
-            constant_types=unit.constant_types,
-        )
+        scope: dict[str, Any] = {}
+        exec(gen_tuner_meta_py(func, True, unit, "cuda"), scope)
+        self.assertEqual(scope["_addmm_fwd_meta"](N=256, K=1024)[0], value)
 
-        expected_strs = [
-            "inline std::tuple<",
-            "_addmm_fwd_meta(",
-            "int64_t N",
-            "int64_t K",
-            "N == 256 && K == 1024",
-            "N == 128 && K == 256",
-            "std::make_tuple",
-        ]
-        for s in expected_strs:
-            self.assertIn(s, result)
-
-    def test_gen_tuner_meta_cpp_uniform_arity_with_amd_kwargs(self) -> None:
-        """HIP configs carry backend options (``waves_per_eu`` etc.)
-        inside the hybrid ``cfg.kwargs``, and only SOME configs set
-        them. The declared tuple return type is inferred from the first
-        cache entry alone, so heterogeneous kwargs must not leak into
-        the emitted tuples -- a length mismatch is a C++ compile error
-        in the wrapper TU that includes the header (caught on a real
-        gfx950 RE lowering)."""
+    @parameterized.expand([("strict", False), ("fallback", True)])
+    def test_keyless_meta_returns_selected_config(
+        self, _name: str, tuner_fallback: bool
+    ) -> None:
         func = self._create_mock_tuned_func()
-        # First entry carries an AMD launch option; second does not.
-        func.cache[(256, 1024)] = triton.Config(
-            {
-                "BLOCK_M": 64,
-                "BLOCK_N": 32,
-                "BLOCK_K": 32,
-                "GROUP_M": 8,
-                "waves_per_eu": 2,
-            },
-            num_warps=2,
-            num_stages=5,
+        unit = self._create_mock_unit()
+        config = next(iter(func.cache.values()))
+        func.key_idx = []
+        func.cache = {(): config}
+        scope: dict[str, Any] = {}
+        exec(gen_tuner_meta_py(func, tuner_fallback, unit, "cuda"), scope)
+        attrs = AutotuneAttrs.from_cfg(config, unit.autotune_fields)
+        expected = tuple(config.kwargs[k] for k in unit.constexpr_keys) + tuple(
+            getattr(attrs, f.name) for f in unit.autotune_fields
         )
-        result = gen_tuner_meta_cpp(
-            func,
-            tuner_fallback=True,
-            constant_types=self._create_mock_unit().constant_types,
-        )
-        declared = re.search(r"inline std::tuple<([^>]*)>", result)
-        assert declared is not None
-        declared_arity = len(declared.group(1).split(","))
-        tuple_arities = {
-            len(m.split(",")) for m in re.findall(r"std::make_tuple\(([^)]*)\)", result)
-        }
-        self.assertEqual(tuple_arities, {declared_arity})
-        # The backend option itself must not appear in the selector.
-        self.assertNotIn("waves_per_eu", result)
+        self.assertEqual(scope["_addmm_fwd_meta"](), expected)
 
     @parameterized.expand(
         [
@@ -446,27 +415,20 @@ class CompilerTest(unittest.TestCase):
             result,
         )
 
-    def test_generate_header_content(self) -> None:
-        """Test that generate_header_content produces expected structure and content."""
-        func = self._create_mock_func()
-        tuned_func = self._create_mock_tuned_func()
-        unit = self._create_mock_unit()
-        descriptors = self._create_descriptors()
-
-        result = generate_header_content(
-            tuned_func=tuned_func,
-            func=func,
-            unit=unit,
-            descriptors=descriptors,
-            tuner_fallback=True,
-            autotune_fields=AutotuneAttrs.fields_for("cuda"),
-        )
+    @parameterized.expand([("cuda",), ("hip",)])
+    def test_generate_header_content(self, backend: str) -> None:
+        with patch(
+            "aot_tensor.compile.template_utils.is_amd", return_value=backend == "hip"
+        ):
+            result = generate_header_content(
+                self._create_mock_func(),
+                self._create_descriptors(),
+                AutotuneAttrs.fields_for(backend),
+            )
 
         expected_strs = [
             "#pragma once",
             "#include <torch/csrc/stable/tensor.h>",
-            "#include <cuda.h>",
-            "#include <cuda_runtime.h>",
             "namespace triton {",
             "namespace aot {",
             "} // namespace aot",
@@ -474,10 +436,7 @@ class CompilerTest(unittest.TestCase):
             "struct gridDims {",
             "GRID_DIM_DEFINED_MACRO",
             "int x = 1;",
-            "cudaStream_t stream = 0;",
-            "_addmm_fwd_meta(int64_t N, int64_t K)",
-            "N == 256 && K == 1024",
-            "N == 128 && K == 256",
+            f"{backend}Stream_t stream = 0;",
             # The proto is emitted one parameter per line, so the signature is
             # no longer a single contiguous string.
             "void _addmm_fwd(",
@@ -487,24 +446,7 @@ class CompilerTest(unittest.TestCase):
         ]
         for s in expected_strs:
             self.assertIn(s, result)
-
-    def test_generate_header_content_without_tuned_func(self) -> None:
-        """Test generate_header_content without autotuning."""
-        func = self._create_mock_func()
-        unit = self._create_mock_unit()
-        descriptors = self._create_descriptors()
-
-        result = generate_header_content(
-            tuned_func=None,
-            func=func,
-            unit=unit,
-            descriptors=descriptors,
-            tuner_fallback=False,
-            autotune_fields=AutotuneAttrs.fields_for("cuda"),
-        )
-
         self.assertNotIn("_addmm_fwd_meta", result)
-        self.assertIn("void _addmm_fwd(", result)
 
     def _assert_hidden(self, content: str, needle: str) -> None:
         """Assert ``needle`` is emitted inside a hidden-visibility region.
@@ -533,12 +475,9 @@ class CompilerTest(unittest.TestCase):
     # a bogus "[TritonAOT] No implementation found".
     def test_generated_header_hides_selector(self) -> None:
         result = generate_header_content(
-            tuned_func=self._create_mock_tuned_func(),
-            func=self._create_mock_func(),
-            unit=self._create_mock_unit(),
-            descriptors=self._create_descriptors(),
-            tuner_fallback=True,
-            autotune_fields=AutotuneAttrs.fields_for("cuda"),
+            self._create_mock_func(),
+            self._create_descriptors(),
+            AutotuneAttrs.fields_for("cuda"),
         )
         self._assert_hidden(result, "void _addmm_fwd(")
 
@@ -678,14 +617,7 @@ class CompilerTest(unittest.TestCase):
 
         with patch("aot_tensor.compile.template_utils.is_amd", return_value=amd):
             sources = {
-                "kernel.h": generate_header_content(
-                    tuned_func=None,
-                    func=func,
-                    unit=unit,
-                    descriptors=descriptors,
-                    tuner_fallback=False,
-                    autotune_fields=autotune_fields,
-                ),
+                "kernel.h": generate_header_content(func, descriptors, autotune_fields),
                 "kernel.cpp": generate_kernel_cpp_content(
                     func,
                     unit,
@@ -811,14 +743,7 @@ class CompilerTest(unittest.TestCase):
         autotune_fields = AutotuneAttrs.fields_for("cuda")
 
         contents = {
-            "header": generate_header_content(
-                tuned_func=self._create_mock_tuned_func(),
-                func=func,
-                unit=unit,
-                descriptors=descriptors,
-                tuner_fallback=True,
-                autotune_fields=autotune_fields,
-            ),
+            "header": generate_header_content(func, descriptors, autotune_fields),
             "kernel.cpp": generate_kernel_cpp_content(
                 func,
                 unit,

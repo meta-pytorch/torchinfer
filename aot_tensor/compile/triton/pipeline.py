@@ -218,8 +218,11 @@ def compile_to_cpp(
     compile_options: Mapping[str, Any] | None = None,
     selector_guard_aliases: SelectorGuardAliasProvider | None = None,
     amd_static_lds: bool = False,
-) -> None:
+) -> tuple[str, ...]:
     """Compile a Triton kernel into .cpp, .h, _torch_op.cpp, _meta.py files.
+
+    Returns the ordered names of the values emitted by ``_meta.py``, for the
+    corresponding wrapper to unpack without inferring the layout again.
 
     Args:
         func: Triton JITFunction or Autotuner to compile.  If autotuned,
@@ -281,14 +284,7 @@ def compile_to_cpp(
     autotune_fields = unit.autotune_fields
 
     # Generate kernel.h file
-    h_content = generate_header_content(
-        tuned_func,  # pyre-ignore[6]: Autotuner when set (verified by is_autotuner)
-        func,
-        unit,
-        descriptors,
-        tuner_fallback,
-        autotune_fields,
-    )
+    h_content = generate_header_content(func, descriptors, autotune_fields)
 
     with open(h_out, "w", encoding=TEXT_ENCODING) as fp:
         fp.write(h_content)
@@ -364,3 +360,5 @@ def compile_to_cpp(
 
     if previous_child_handler is not None:
         signal.signal(signal.SIGCHLD, previous_child_handler)
+
+    return unit.autotune_param_names

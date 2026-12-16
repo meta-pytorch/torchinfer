@@ -242,7 +242,7 @@ class TritonAOTCallTest(_MarkerResetTest):
         fn = MagicMock()
         fn.run.return_value = "OUT"
         marker = TritonAOT(fn, {})
-        collector = MagicMock()
+        collector = MagicMock(return_value=None)
         if registered:
             TritonAOT.set_spec_collector(collector)
 
@@ -271,7 +271,7 @@ class TritonAOTCallTest(_MarkerResetTest):
         fn = MagicMock()
         options = {"enable_fp_fusion": False, "enable_reflect_ftz": False}
         marker = TritonAOT(fn, {}, compile_options=options)
-        collector = MagicMock()
+        collector = MagicMock(return_value=None)
         TritonAOT.set_spec_collector(collector)
         backend = MagicMock()
         backend.parse_options.return_value.__dict__ = dict.fromkeys(defined)
@@ -302,7 +302,7 @@ class TritonAOTCallTest(_MarkerResetTest):
     ) -> None:
         fn = MagicMock()
         marker = TritonAOT(fn, {}, compile_options={"enable_fp_fusion": False})
-        collector = MagicMock()
+        collector = MagicMock(return_value=None)
         if registered:
             TritonAOT.set_spec_collector(collector)
 

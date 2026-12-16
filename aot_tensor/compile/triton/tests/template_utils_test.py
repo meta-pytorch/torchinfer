@@ -41,7 +41,6 @@ class TemplateUtilsTest(unittest.TestCase):
                     "#include <torch/csrc/stable/tensor.h>",
                     "namespace triton {",
                     "struct gridDims",
-                    "// __TRITON_AOT_GENERATE_BEGIN__ TUNER_META_CPP",
                     "// __TRITON_AOT_GENERATE_BEGIN__ SELECTOR_PROTO",
                 ],
             ),

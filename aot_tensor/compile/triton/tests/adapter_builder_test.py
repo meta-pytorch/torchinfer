@@ -8,11 +8,7 @@ from types import ModuleType
 from unittest.mock import patch
 
 from aot_tensor.build.extension_build_config import ExtensionBuildConfig
-from aot_tensor.compile.adapter_base import (
-    CompileContext,
-    CompiledArtifact,
-    KernelSpecs,
-)
+from aot_tensor.compile.adapter_base import CompileContext, CompiledArtifact
 from aot_tensor.compile.triton import adapter
 from triton.backends.compiler import GPUTarget
 
@@ -54,7 +50,7 @@ class TritonExtensionBuildConfigTest(unittest.TestCase):
                 patch.object(
                     adapter,
                     "get_kernel_specs",
-                    return_value={object(): KernelSpecs()},
+                    return_value={object(): adapter.TritonAdapter.kernel_specs_type()},
                 ),
                 patch.object(adapter, "unwrap_to_jit", return_value=test_kernel),
                 patch.object(adapter, "_resolve_autotune_cache"),

@@ -14,11 +14,8 @@ import unittest
 # @dep=//aot_tensor/compile/triton/templates:triton_templates
 from aot_tensor.compile.template_utils import TemplateSet
 
-# Every generated region named after the kernel alone: one .so per forward
-# method defines the same `triton::aot::<kernel>` and `<kernel>_meta`, and the
-# predictor dlopens them all into one process.
+# Each forward method's .so defines the same `triton::aot::<kernel>` symbol.
 _HIDDEN_REGIONS: tuple[tuple[str, str], ...] = (
-    ("kernel.h", "TUNER_META_CPP"),
     ("kernel.h", "SELECTOR_PROTO"),
     ("kernel.cpp", "SELECTOR"),
 )

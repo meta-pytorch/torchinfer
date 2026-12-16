@@ -32,14 +32,16 @@ logger: logging.Logger = logging.getLogger(__name__)
 # naming the plugin modules, and the plugins depend on ``compile_state`` (not the
 # reverse). Wiring above them keeps the graph acyclic.
 # ---------------------------------------------------------------------------
-def _triton_spec_collector(marker: TritonAOT, *args: Any, **kwargs: Any) -> None:
+def _triton_spec_collector(
+    marker: TritonAOT, *args: Any, **kwargs: Any
+) -> Callable[[], None] | None:
     """Forward a Triton marker call to the Triton plugin's ``collect``. Lazy
     import so this module never statically depends on the DSL (no cycle)."""
     from aot_tensor.compile.triton.adapter import (  # @manual=//aot_tensor/compile/triton:adapter
         collect,
     )
 
-    collect(marker, *args, **kwargs)
+    return collect(marker, *args, **kwargs)
 
 
 def _cutedsl_spec_collector(marker: CuTeAOT, *args: Any, **kwargs: Any) -> None:

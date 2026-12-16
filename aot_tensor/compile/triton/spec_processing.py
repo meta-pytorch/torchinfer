@@ -40,10 +40,8 @@ The 4-face codegen contract (cpp signature / cpp guards / meta tuple /
 wrapper unpack) is anchored on ``constexpr_keys + autotune_fields`` --
 the A3-autotuner-subset followed by B.
 
-The Python wrapper transform (``TritonAOTOperatorTransform``,
-``transform/kernel_wrapper_codegen.py``) re-derives the same
-A3-autotuner-subset + B name list directly from the autotuner via
-``compute_autotune_param_names``; it does not read the ``OpsUnit``.
+The Python wrapper transform consumes the order returned by ``compile_to_cpp``.
+Standalone transforms without a build infer it from the autotuner and backend.
 """
 
 from __future__ import annotations
@@ -227,7 +225,7 @@ def compute_autotune_param_names(
     autotuner: triton.runtime.autotuner.Autotuner | None,
     backend: str,
 ) -> list[str]:
-    """Flat ``constexpr_keys + autotune_field_names`` for *backend*."""
+    """Infer the metadata tuple order for wrapper generation without a build."""
     constexpr_keys = _compute_constexpr_keys(autotuner) if autotuner is not None else ()
     autotune_fields = AutotuneAttrs.fields_for(backend)
     return list(constexpr_keys) + [f.name for f in autotune_fields]
@@ -332,6 +330,11 @@ class OpsUnit:
     # Per-block opt-in dynamic SMEM cap (bytes). Set by ``from_raw_specs``;
     # defaults to ``sys.maxsize`` (no filter) for bare-ctor test use.
     smem_cap: int = sys.maxsize
+
+    @property
+    def autotune_param_names(self) -> tuple[str, ...]:
+        """Names in the order emitted by the Python tuner metadata function."""
+        return self.constexpr_keys + tuple(f.name for f in self.autotune_fields)
 
     def drop_oversize_specs(
         self,

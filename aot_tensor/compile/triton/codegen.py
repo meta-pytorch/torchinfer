@@ -39,11 +39,7 @@ from aot_tensor.compile.triton.compat import (
 )
 from aot_tensor.compile.triton.launch_header import find_launch_header
 from aot_tensor.compile.triton.spec_processing import AutotuneAttrs, KernelSpec, OpsUnit
-from aot_tensor.compile.triton.utils import (
-    cfg_constexpr_keys,
-    hash_kernel_name,
-    unwrap_to_jit,
-)
+from aot_tensor.compile.triton.utils import hash_kernel_name, unwrap_to_jit
 from aot_tensor.constants import generated_header
 from triton.runtime.jit import JITFunction
 
@@ -226,13 +222,6 @@ def {meta_func_name}({in_args}):
     {returns_comment}
     {guards}
     {tail}
-"""
-
-_META_CPP_TMPL = """
-inline std::tuple<{return_type}> {meta}({in_args}) {{
-  {guards}
-  {tail}
-}}
 """
 
 
@@ -1073,6 +1062,13 @@ def meta_hook_takes_field_defaults(func: Any) -> bool:
     return "autotune_field_defaults" in inspect.signature(hook).parameters
 
 
+def _meta_values(cfg: triton.Config, unit: OpsUnit) -> tuple[Any, ...]:
+    attrs = AutotuneAttrs.from_cfg(cfg, unit.autotune_fields)
+    return tuple(cfg.kwargs[k] for k in unit.constexpr_keys) + tuple(
+        getattr(attrs, f.name) for f in unit.autotune_fields
+    )
+
+
 def gen_tuner_meta_py(
     func: Any,
     tuner_fallback: bool,
@@ -1083,6 +1079,7 @@ def gen_tuner_meta_py(
 
     guard_list = []
     autotune_fields = unit.autotune_fields
+    return_names = unit.autotune_param_names
 
     # Use custom meta generation function if available (PPO hook).
     # Pass down the field table so PPO renders the same arity AOT-T
@@ -1101,6 +1098,7 @@ def gen_tuner_meta_py(
     if hasattr(func, "cache") and is_non_empty_mapping_of_type(
         func.cache, triton.runtime.autotuner.Config
     ):
+        configs = func.cache
         # auto tuned configs
         arg_names, key_idx = key_names_and_idx(func)
 
@@ -1111,20 +1109,13 @@ def gen_tuner_meta_py(
             ]
         )
 
-        kernel_constexpr_keys = list(unit.constexpr_keys)
-        return_names = kernel_constexpr_keys + [f.name for f in autotune_fields]
-
-        for key, cfg in func.cache.items():
-            attrs = AutotuneAttrs.from_cfg(cfg, autotune_fields)
-            val = tuple(
-                [cfg.kwargs[k] for k in kernel_constexpr_keys]
-                + [getattr(attrs, f.name) for f in autotune_fields]
-            )
+        for key, cfg in configs.items():
+            val = _meta_values(cfg, unit)
             vals.append(val)
             equations = []
             for arg, value in zip(arg_names, key):
                 if isinstance(value, str):
-                    equations.append(f"{arg} == '{value}'")
+                    equations.append(f"{arg} == {value!r}")
                 elif isinstance(value, bool):
                     equations.append(f"{arg} == {int(value)}")
                 else:
@@ -1136,7 +1127,6 @@ def gen_tuner_meta_py(
         # default configs — single spec, use specs[0]
         in_args = ""
         arg_names = [f.name for f in autotune_fields]
-        return_names = [f.name for f in autotune_fields]
         val = tuple(getattr(unit.specs[0].autotune, f.name) for f in autotune_fields)
         vals.append(val)
 
@@ -1163,123 +1153,19 @@ def gen_tuner_meta_py(
     )
 
 
-def gen_tuner_meta_cpp(
-    func: Any,
-    tuner_fallback: bool,
-    constant_types: dict[int, type[Any]],
-) -> str:
-    # TODO(changpan): This C++ inline _meta is currently dead code — no C++ caller
-    # invokes it.  The Python _meta.py (gen_tuner_meta_py) is the only consumer.
-    # Double check, try remove this and the TUNER_META_CPP template region.
-    def infer_arg_type(idx: int) -> str:
-        if idx in constant_types:
-            return PY_TYPES_TO_CPP_TYPES[constant_types[idx]]
-        else:
-            return "int64_t"
-
-    arg_names, key_idx = key_names_and_idx(func)
-
-    in_args = ", ".join(
-        [f"{infer_arg_type(idx)} {name}" for idx, name in zip(key_idx, arg_names)]
-    )
-
-    vals = []
-    guard_list = []
-    # ``cfg.kwargs`` is the hybrid dict (constexprs + backend launch
-    # options): HIP configs may carry ``waves_per_eu``-style options that
-    # NV configs (or sibling HIP configs) don't, so raw values() gives
-    # DIFFERENT tuple lengths across cache entries -- but the declared
-    # return type is inferred from vals[0] alone, and a length mismatch
-    # is a C++ compile error in the wrapper TU that includes this
-    # header. Filter POSITIVELY by kernel-signature membership
-    # (``cfg_constexpr_keys``) rather than by the known-backend-option
-    # complement (reviewer catch: a FUTURE backend knob absent from the
-    # AutotuneAttrs mirror would survive a complement filter and re-open
-    # the exact arity bug this fixes); the backend options already live
-    # in the launch metadata, not in this (dead-code) selector.
-    for key, cfg in func.cache.items():
-        val = [cfg.kwargs[k] for k in cfg_constexpr_keys(func, cfg)] + [
-            cfg.num_warps,
-            cfg.num_stages,
-        ]
-        val = tuple(val)
-        # Belt-and-suspenders (P2487810135 R3a): cfg_constexpr_keys filters
-        # by kernel-signature membership so arity SHOULD be uniform, but
-        # two configs can still disagree on WHICH signature CONSTEXPRs
-        # they set. That mismatch is a C++ compile error in every TU that
-        # includes this header -- fail at generation time with names.
-        if vals and len(val) != len(vals[0]):
-            raise ValueError(
-                "gen_tuner_meta_cpp: non-uniform meta-tuple arity "
-                f"({len(val)} vs {len(vals[0])}) across autotune cache "
-                f"entries of {unwrap_to_jit(func).__name__}: configs "
-                "disagree on which kernel CONSTEXPRs they set"
-            )
-        vals.append(val)
-        equations = []
-        for arg, value in zip(arg_names, key):
-            if isinstance(value, str):
-                equations.append(f'{arg} == "{value}"')
-            elif isinstance(value, bool):
-                equations.append(f"{arg} == {int(value)}")
-            else:
-                equations.append(f"{arg} == {value}")
-        predicate = " && ".join(equations) or "true"
-        guard_list.append(f"if ({predicate}) return std::make_tuple{val};")
-    guards = ("\n" + " " * _INDENT).join(guard_list)
-    name = unwrap_to_jit(func).__name__
-    meta = name + "_meta"
-    fmt_args = ", ".join([f"{arg_name}" for arg_name in arg_names])
-    raise_runtime_error_str = f"""throw std::runtime_error("No autotuning config found for {name}({fmt_args})");"""
-    fallback_str = f"""return std::make_tuple{Counter(vals).most_common(1)[0][0]};"""
-    # Infer the return type from the actual values
-    return_type = _infer_return_type(vals[0])
-    return _META_CPP_TMPL.format(
-        return_type=return_type,
-        meta=meta,
-        in_args=in_args,
-        guards=guards,
-        tail=fallback_str if tuner_fallback else raise_runtime_error_str,
-    )
-
-
-def _infer_return_type(vals: tuple[Any, ...]) -> str:
-    types = [PY_TYPES_TO_CPP_TYPES.get(type(val)) for val in vals]
-    try:
-        # pyre-fixme[6]: For 1st argument expected
-        #  `Iterable[typing_extensions.LiteralString]` but got `List[Optional[str]]`.
-        return ", ".join(types)
-    except TypeError:  # one of the types cannot be inferred, e.g. `None`
-        raise ValueError("Cannot infer return type from `vals`")
-
-
 # ---------------------------------------------------------------------------
 # Top-level codegen entry points
 # ---------------------------------------------------------------------------
 
 
 def generate_header_content(
-    tuned_func: triton.runtime.autotuner.Autotuner | None,
     func: JITFunction[Callable[..., Any]],
-    unit: OpsUnit,
     descriptors: list[ArgDescriptor],
-    tuner_fallback: bool,
     autotune_fields: tuple[Field[Any], ...],
 ) -> str:
     """Generate the content of the .h header file."""
-    tuner_meta_cpp = (
-        gen_tuner_meta_cpp(tuned_func, tuner_fallback, unit.constant_types)
-        if tuned_func
-        else ""
-    )
     selector_proto = gen_selector_proto(descriptors, func.__name__, autotune_fields)
-    return TRITON_TEMPLATES.render(
-        "kernel.h",
-        {
-            "TUNER_META_CPP": tuner_meta_cpp,
-            "SELECTOR_PROTO": selector_proto,
-        },
-    )
+    return TRITON_TEMPLATES.render("kernel.h", {"SELECTOR_PROTO": selector_proto})
 
 
 def generate_kernel_cpp_content(

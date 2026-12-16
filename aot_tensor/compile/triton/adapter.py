@@ -9,9 +9,9 @@ import inspect
 import logging
 import os
 import pickle
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from inspect import getcallargs, Parameter, signature
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, cast, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -23,10 +23,11 @@ from aot_tensor.compile.adapter_base import (
     CompileContext,
     DslCompileConfig,
     hash_spec,
+    KernelSpecs,
 )
 from aot_tensor.compile.compile_state import add_spec, get_kernel_specs, register_active
 from aot_tensor.compile.stable_types import SCALAR_TYPES
-from aot_tensor.compile.triton.codegen import is_non_empty_mapping_of_type
+from aot_tensor.compile.triton.codegen import key_names_and_idx
 from aot_tensor.compile.triton.compat import (
     get_kernel_name,
     upstream_triton_uses_static_lds,
@@ -79,6 +80,12 @@ logger: logging.Logger = logging.getLogger(__name__)
 # =====================================================================
 
 
+@dataclass
+class _TritonKernelSpecs(KernelSpecs):
+    captured_configs: AutotuneCache = field(default_factory=dict)
+    autotune_param_names: tuple[str, ...] | None = None
+
+
 def _collect_triton_spec(
     fn: KernelInterface[Callable[..., Any]],
     annotations: Dict[str, Annotation],
@@ -105,7 +112,6 @@ def _collect_triton_spec(
     - an unannotated int got specialized, or
     - inferred has perf hints the annotation lacks (perf variant).
     """
-    _ensure_multi_config_autotuner(fn)
     plain = infer_spec(fn, annotations, launch_args, launch_kwargs)
     plain_hash = hash_spec(plain)
     spec = infer_spec(fn, annotations, launch_args, launch_kwargs, specialize_ints=True)
@@ -146,28 +152,6 @@ def _collect_triton_spec(
 # =====================================================================
 # spec inference (Triton-specific)
 # =====================================================================
-
-
-def _ensure_multi_config_autotuner(fn: KernelInterface[Callable[..., Any]]) -> None:
-    """Duplicate a single ``@triton.autotune`` Config so Triton runs the
-    benchmark path and populates ``Autotuner.cache``.
-
-    Triton's ``Autotuner.run()`` skips benchmarking when
-    ``len(self.configs) == 1`` and never writes ``self.cache``. AOT-T
-    enumerates kernel variants from ``autotuner.cache``, so without this
-    a single-Config kernel collects zero specs.
-    """
-    if not is_autotuner(fn):
-        return
-    # pyre-ignore[16]
-    if len(fn.configs) != 1:
-        return
-    # pyre-ignore[16]
-    fn.configs = list(fn.configs) + [copy.copy(fn.configs[0])]
-    logger.info(
-        "TritonAOT: duplicated single Config on %r so autotune cache populates.",
-        fn,
-    )
 
 
 def _unwrap_triton_fn(
@@ -400,28 +384,29 @@ def _resolve_autotune_cache(
     fn_name: str,
     fn_dir: str,
     overrides: dict[str, AutotuneCache],
-) -> None:
-    """Apply override (if matched) and dump the autotune cache to fn_dir.
-
-    ``cache`` is an ``Autotuner``-only concept, so this is a no-op for
-    non-autotuned kernels.
-    """
+    collected: _TritonKernelSpecs,
+) -> KernelInterface[Callable[..., Any]]:
+    """Build a compile-local tuner from an override or successful launches."""
     autotuner = try_get_autotuner(fn)
     if autotuner is None:
-        return
+        return fn
 
-    override = overrides.get(fn_name)
-    if override is not None:
-        logger.info(f"[AOTT]: Overriding autotune cache for {fn_name}")
-        autotuner.cache = override
+    configs = overrides.get(fn_name, collected.captured_configs)
+    if not configs:
+        raise ValueError(
+            f"TritonAOT: {fn_name} has no captured autotune selections or nonempty "
+            "override; a replay launch must succeed before lowering."
+        )
 
-    # Dump the resolved autotune cache to disk so tests can inspect it;
-    # the compile itself never reads this file back.
-    if is_non_empty_mapping_of_type(autotuner.cache, Config):
-        with open(f"{fn_dir}/{fn_name}_autotune_cache", "wb") as data:
-            # Triton 3.8's ``_AutotuneCache`` pickles to an empty dict.
-            # @lint-ignore PYTHONPICKLEISBAD
-            pickle.dump(dict(autotuner.cache), data)
+    compile_tuner = copy.copy(autotuner)
+    compile_tuner.cache = {key: _snapshot_config(cfg) for key, cfg in configs.items()}
+    diagnostic_cache = {key: copy.copy(cfg) for key, cfg in compile_tuner.cache.items()}
+    for config in diagnostic_cache.values():
+        config.pre_hook = None
+    with open(f"{fn_dir}/{fn_name}_autotune_cache", "wb") as data:
+        # @lint-ignore PYTHONPICKLEISBAD
+        pickle.dump(diagnostic_cache, data)
+    return compile_tuner
 
 
 def _extract_default_values(jit_fn: JITFunction[Callable[..., Any]]) -> dict[str, Any]:
@@ -540,11 +525,13 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
     """AOT-T DSL integration for native Triton kernels (``@triton_aot``)."""
 
     name: str = TRITON
+    kernel_specs_type: type[KernelSpecs] = _TritonKernelSpecs
     # Overwritten by compile_and_build from the config. Declared here, sourced
     # from the config's own default, so ``generate_wrapper_files`` on an
     # adapter that never compiled in this process still resolves -- and the
     # default itself is still declared in exactly one place.
     _op_namespace: str = TritonCompileConfig.op_namespace
+    _gpu_target: GPUTarget | None = None
 
     def compile_and_build(self, ctx: CompileContext) -> None:
         # Materialized when absent so every default lives in exactly one place
@@ -574,7 +561,7 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
         # torch.ops.<ns>.<name> call must name the same namespace this build
         # registers under.
         self._op_namespace = cfg.op_namespace
-        self._compiled_gpu_target = gpu_target
+        self._gpu_target = gpu_target
         self._compare_folder = cfg.compare_folder
 
         logger.info(f"[AOTT]: compiling {len(kernel_specs)} kernels")
@@ -609,12 +596,14 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
             fn_dir = fn_dirs[fn]
             os.makedirs(fn_dir, exist_ok=True)
 
-            _resolve_autotune_cache(fn, fn_name, fn_dir, auto_tune_overrides)
-
+            kspec = cast(_TritonKernelSpecs, kspec)
+            compile_fn = _resolve_autotune_cache(
+                fn, fn_name, fn_dir, auto_tune_overrides, kspec
+            )
             default_values = _extract_default_values(jit_fn)
 
-            compile_to_cpp(
-                func=fn,
+            kspec.autotune_param_names = compile_to_cpp(
+                func=compile_fn,
                 base_specs=kspec.specs,
                 install_dir=f"{fn_dir}",
                 prefix=f"{fn_name}",
@@ -673,7 +662,9 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
         ``generate_wrapper_files_skeleton``.
         """
         jit_fn = unwrap_to_jit(match)
-        kspec = get_kernel_specs(self.name).get(match.fn)
+        kspec = cast(
+            _TritonKernelSpecs | None, get_kernel_specs(self.name).get(match.fn)
+        )
         declared = dict(match.compile_options)
         if kspec is not None and kspec.compile_options != declared:
             # The rewritten call runs the cubin, not this marker's JIT launch.
@@ -692,9 +683,12 @@ class TritonAdapter(AOTTAdapter[TritonAOT]):
             transformer=TritonAOTOperatorTransform(
                 kernel=match,
                 op_namespace=self._op_namespace,
-                gpu_target=getattr(self, "_compiled_gpu_target", None),
+                gpu_target=self._gpu_target,
                 launcher_globals=getattr(node_target, "__globals__", None),
                 compare_folder=getattr(self, "_compare_folder", None),
+                autotune_params=kspec.autotune_param_names
+                if kspec is not None
+                else None,
             ),
             compile_path=compile_path,
             package_importer=package_importer,
@@ -705,7 +699,7 @@ def collect(
     marker: TritonAOT,
     *args: Any,
     **kwargs: Any,
-) -> None:
+) -> Callable[[], None] | None:
     """Collect a Triton kernel spec. Invoked via the spec collector that
     ``enable_spec_collection`` registers on ``TritonAOT`` (fired from
     ``TritonAOT.run`` while compile is active). Registers ``TritonAdapter`` as active
@@ -737,6 +731,47 @@ def collect(
         collected = kernel_specs.get(marker.fn)
         if collected is not None:
             collected.compile_options = options
+
+    if collected is not None and try_get_autotuner(marker.fn) is not None:
+        triton_specs = cast(_TritonKernelSpecs, collected)
+        return lambda: _capture_autotune_selection(
+            triton_specs, marker.fn, args, kwargs
+        )
+    return None
+
+
+def _snapshot_config(config: Config) -> Config:
+    snapshot = copy.copy(config)
+    snapshot.kwargs = copy.deepcopy(config.kwargs)
+    return snapshot
+
+
+def _capture_autotune_selection(
+    collected: _TritonKernelSpecs,
+    fn: KernelInterface[Callable[..., Any]],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> None:
+    autotuner = try_get_autotuner(fn)
+    assert autotuner is not None
+    config = autotuner.best_config
+    if not isinstance(config, Config):
+        raise TypeError(
+            f"TritonAOT: {fn} did not expose a selected Config after its run"
+        )
+    _, bound = _resolve_call_args(fn, *args, **kwargs)
+    names, _ = key_names_and_idx(autotuner)
+    key = tuple(bound[name] for name in names)
+    previous = collected.captured_configs.get(key)
+    if previous is None:
+        collected.captured_configs[key] = _snapshot_config(config)
+    elif previous.all_kwargs() != config.all_kwargs():
+        logger.warning(
+            "TritonAOT: %s selected different configurations for dispatch key %r; "
+            "keeping the first selection.",
+            fn,
+            key,
+        )
 
 
 # =====================================================================
@@ -772,6 +807,7 @@ class TritonAOTOperatorTransform(ast.NodeTransformer):
         gpu_target: Optional[GPUTarget] = None,
         launcher_globals: Optional[Mapping[str, Any]] = None,
         compare_folder: Optional[CompareFolder] = None,
+        autotune_params: Sequence[str] | None = None,
     ) -> None:
         self._op_namespace: str = op_namespace
         super().__init__()
@@ -782,8 +818,12 @@ class TritonAOTOperatorTransform(ast.NodeTransformer):
         self._kernel_jit_fn: JITFunction[Callable[..., Any]] = unwrap_to_jit(kernel)
         self._kernel_autotuner: Optional[Autotuner] = try_get_autotuner(kernel)
         self._kernel_name: str = get_kernel_name(self._kernel_jit_fn)
-        self._autotune_params: List[str] = compute_autotune_param_names(
-            self._kernel_autotuner, self.gpu_target.backend
+        self._autotune_params: list[str] = (
+            list(autotune_params)
+            if autotune_params is not None
+            else compute_autotune_param_names(
+                self._kernel_autotuner, self.gpu_target.backend
+            )
         )
 
         self._lambda_arg_name: Optional[str] = None
